@@ -1,6 +1,6 @@
 use crate::{Frames, SyncStorage};
 use prism_core::sync::{
-    change_wins, partition_sync_batch_changes, Change, Head, ItemKey, Stamp, SyncBatch,
+    change_wins, partition_sync_batch_changes, Change, Head, HybridClock, ItemKey, Stamp, SyncBatch,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,12 +14,25 @@ const MAX_DEVICE_ID_UTF16_UNITS: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncBatchPlan {
     pub winners: Vec<Change>,
+    pub bases: Vec<BasedChange>,
     pub raise: BTreeMap<String, i64>,
     pub retired_progress: BTreeMap<String, i64>,
     pub retired_ids: BTreeSet<String>,
     pub skipped: usize,
     pub proof: bool,
     pub evidence: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncBatchApplyError {
+    #[error(transparent)]
+    Storage(#[from] io::Error),
+    #[error(transparent)]
+    Frame(#[from] crate::FrameError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Recovery(#[from] SyncRecoveryError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -346,6 +359,8 @@ pub struct SyncRecoveredState {
     pub retired_ids: BTreeSet<String>,
     pub retired_me: bool,
     pub rebased: BTreeMap<ItemKey, String>,
+    log_suspect: bool,
+    log_bytes: usize,
 }
 
 impl SyncRecoveredState {
@@ -488,8 +503,20 @@ impl SyncRecoveredState {
             }
         }
 
+        let bases = winners
+            .iter()
+            .filter(|change| {
+                !change.kind.starts_with('_') && !self.pending.contains_key(&change.key())
+            })
+            .map(|change| BasedChange {
+                key: change.key(),
+                base: self.items.get(&change.key()).cloned(),
+            })
+            .collect();
+
         Ok(SyncBatchPlan {
             winners,
+            bases,
             raise,
             retired_progress,
             retired_ids,
@@ -517,6 +544,8 @@ impl SyncRecoveredState {
             retired_ids: BTreeSet::new(),
             retired_me: false,
             rebased: BTreeMap::new(),
+            log_suspect: false,
+            log_bytes: 0,
         }
     }
 
@@ -571,6 +600,59 @@ impl SyncRecoveredState {
         })?;
         storage.clear_log()?;
         Ok(())
+    }
+
+    pub fn apply_batch_plan(
+        &mut self,
+        storage: &dyn SyncStorage,
+        plan: &SyncBatchPlan,
+        at: i64,
+        max_drift_ms: i64,
+        floor_ms: i64,
+    ) -> Result<Vec<Change>, SyncBatchApplyError> {
+        if plan.winners.is_empty() && plan.raise.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clock = HybridClock::with_clock(
+            self.device.clone(),
+            move || at,
+            self.clock.clone(),
+            max_drift_ms,
+            floor_ms,
+        );
+        for change in &plan.winners {
+            clock.receive(&change.stamp);
+        }
+        let frame = SyncFrame {
+            changes: plan.winners.clone(),
+            seen: plan.raise.clone(),
+            clock: Some(clock.last()),
+            at,
+            bases: plan.bases.clone(),
+            delivered: Vec::new(),
+            peer: None,
+            peer_seen: None,
+            dropped: Vec::new(),
+            epoch: self.epoch,
+            peer_device: None,
+            forget: Vec::new(),
+            reid_due: None,
+            rebased: Vec::new(),
+        };
+        let encoded = Frames::encode(&frame.encode_json()?)?;
+        if self.log_suspect {
+            self.checkpoint(storage)?;
+            self.log_suspect = false;
+            self.log_bytes = 0;
+        }
+        if let Err(error) = storage.append_log(&encoded) {
+            self.log_suspect = true;
+            return Err(error.into());
+        }
+
+        self.log_bytes += encoded.len();
+        self.apply_frame(frame);
+        Ok(plan.winners.clone())
     }
 
     fn apply_frame(&mut self, frame: SyncFrame) {
@@ -751,9 +833,12 @@ pub fn open_sync_state(
 ) -> Result<SyncRecoveredState, SyncRecoveryError> {
     let recovery = read_sync_recovery(storage)?;
     let checkpoint_needed = recovery.snapshot.is_none() || recovery.log.is_torn();
-    let state = recovery.restore_state(new_device_id, now_ms)?;
+    let log_bytes = recovery.log.total_bytes;
+    let mut state = recovery.restore_state(new_device_id, now_ms)?;
     if checkpoint_needed {
         state.checkpoint(storage)?;
+    } else {
+        state.log_bytes = log_bytes;
     }
     Ok(state)
 }
@@ -762,6 +847,39 @@ pub fn open_sync_state(
 mod tests {
     use super::*;
     use crate::MemorySyncStorage;
+    use std::io;
+
+    struct FailingAppendStorage;
+
+    impl SyncStorage for FailingAppendStorage {
+        fn read_snapshot(&self) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn write_snapshot(&self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn read_log(&self) -> io::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn append_log(&self, _: &[u8]) -> io::Result<()> {
+            Err(io::Error::other("injected append failure"))
+        }
+
+        fn clear_log(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn flag(&self, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn set_flag(&self, _: &str, _: bool) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     const FORMAT_2_SAMPLE: &str = r#"{
         "format":2,
@@ -1131,6 +1249,11 @@ mod tests {
     fn batch_plan_applies_marker_and_device_limits_and_resolves_winners() {
         let mut state = SyncRecoveredState::new("phone".to_owned());
         state.seen.insert("phone".to_owned(), 1);
+        state.clock = Some(Stamp {
+            wall: 50,
+            counter: 0,
+            device: "phone".to_owned(),
+        });
         let existing = Change {
             seq: 1,
             kind: "playlist".to_owned(),
@@ -1190,6 +1313,41 @@ mod tests {
             state.plan_batch(&batch, 100, 10, 0, 1),
             Err(SyncBatchPlanError::TooManyDevices)
         ));
+
+        let unchanged_items = state.items.clone();
+        let unchanged_seen = state.seen.clone();
+        state.checkpoint(&FailingAppendStorage).unwrap();
+        assert!(matches!(
+            state.apply_batch_plan(
+                &FailingAppendStorage,
+                &plan,
+                100,
+                HybridClock::MAX_DRIFT_MS,
+                0
+            ),
+            Err(SyncBatchApplyError::Storage(_))
+        ));
+        assert_eq!(state.items, unchanged_items);
+        assert_eq!(state.seen, unchanged_seen);
+
+        let storage = MemorySyncStorage::default();
+        let applied = state
+            .apply_batch_plan(&storage, &plan, 100, HybridClock::MAX_DRIFT_MS, 0)
+            .unwrap();
+        assert_eq!(applied.len(), 3);
+        let recovered = open_sync_state(&storage, || "unused".to_owned(), 100).unwrap();
+        assert_eq!(
+            recovered.items[&ItemKey {
+                kind: "playlist".to_owned(),
+                id: "favorites".to_owned()
+            }]
+                .value
+                .as_deref(),
+            Some("winner")
+        );
+        assert_eq!(recovered.seen["peer"], 8);
+        assert_eq!(recovered.seen["phone"], 2);
+        assert_eq!(recovered.pending.len(), 3);
     }
 
     #[test]
