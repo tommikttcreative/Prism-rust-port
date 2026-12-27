@@ -1,4 +1,10 @@
-use prism_core::RefusalRun;
+use prism_core::{
+    sync::{Change, Edit, Member, OrderedListStore, OrderedLists, Stamp},
+    RefusalRun,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::io::{self, BufRead, Write};
 
 fn main() {
@@ -9,51 +15,237 @@ fn main() {
 }
 
 fn run(input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let mut run = RefusalRun::new();
-    writeln!(
-        output,
-        "Prism Rust engine diagnostic (type help for commands)"
-    )?;
+    let mut engine = Engine::default();
+    writeln!(output, "Prism Rust engine console (type help for commands)")?;
 
     for line in input.lines() {
         let line = line?;
-        match line.trim() {
-            "refused" => {
-                let stopped = run.refused();
-                writeln!(
-                    output,
-                    "in_a_row={} holds_autoplay={} stopped={stopped}",
-                    run.in_a_row(),
-                    run.holds_autoplay()
-                )?;
-            }
-            "heard" => {
-                let autoplay_was_held = run.over();
-                writeln!(
-                    output,
-                    "in_a_row={} holds_autoplay={} autoplay_was_held={autoplay_was_held}",
-                    run.in_a_row(),
-                    run.holds_autoplay()
-                )?;
-            }
-            "status" => writeln!(
-                output,
-                "in_a_row={} holds_autoplay={}",
-                run.in_a_row(),
-                run.holds_autoplay()
-            )?,
-            "help" => writeln!(output, "Commands: refused, heard, status, help, quit")?,
-            "quit" => break,
-            "" => {}
-            command => {
-                writeln!(
-                    output,
-                    "Unknown command: {command}. Type help for commands."
-                )?;
-            }
+        match execute(&mut engine, &line) {
+            Ok(Command::Quit) => break,
+            Ok(Command::Output(message)) => writeln!(output, "{message}")?,
+            Err(error) => writeln!(output, "error: {error}")?,
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Engine {
+    playback: RefusalRun,
+    store: MemoryStore,
+}
+
+#[derive(Default)]
+struct MemoryStore {
+    rows: BTreeMap<(String, String), Change>,
+    wall: i64,
+    sequence: i64,
+}
+
+impl OrderedListStore for MemoryStore {
+    type Error = Infallible;
+
+    fn get(&self, kind: &str, id: &str) -> Result<Option<Change>, Self::Error> {
+        Ok(self.rows.get(&(kind.to_owned(), id.to_owned())).cloned())
+    }
+
+    fn scan(&self, kind: &str, prefix: &str) -> Result<Vec<Change>, Self::Error> {
+        Ok(self
+            .rows
+            .iter()
+            .filter(|((row_kind, id), _)| row_kind == kind && id.starts_with(prefix))
+            .map(|(_, change)| change.clone())
+            .collect())
+    }
+
+    fn write(&mut self, edits: Vec<Edit>) -> Result<Vec<Change>, Self::Error> {
+        let mut changes = Vec::with_capacity(edits.len());
+        for edit in edits {
+            self.sequence += 1;
+            let prior = self
+                .rows
+                .get(&(edit.kind.clone(), edit.id.clone()))
+                .map(|change| change.stamp.wall)
+                .into_iter()
+                .chain(edit.after.map(|stamp| stamp.wall))
+                .max()
+                .unwrap_or(0);
+            self.wall = self.wall.max(prior).saturating_add(1);
+            let change = Change {
+                seq: self.sequence,
+                kind: edit.kind,
+                id: edit.id,
+                stamp: Stamp {
+                    wall: self.wall,
+                    counter: 0,
+                    device: "cli".to_owned(),
+                },
+                value: edit.value,
+            };
+            self.rows
+                .insert((change.kind.clone(), change.id.clone()), change.clone());
+            changes.push(change);
+        }
+        Ok(changes)
+    }
+}
+
+enum Command {
+    Output(String),
+    Quit,
+}
+
+fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
+    let line = line.trim();
+    let (name, args) = line
+        .split_once(char::is_whitespace)
+        .map_or((line, ""), |(name, args)| (name, args.trim()));
+    match name {
+        "" => Ok(Command::Output(String::new())),
+        "quit" => Ok(Command::Quit),
+        "help" => Ok(Command::Output(
+            "Commands: refused, heard, status, playlist LIST, add LIST MEMBER JSON, remove LIST MEMBER, reorder LIST MEMBER..., help, quit".to_owned(),
+        )),
+        "refused" if args.is_empty() => {
+            let stopped = engine.playback.refused();
+            Ok(Command::Output(format!(
+                "in_a_row={} holds_autoplay={} stopped={stopped}",
+                engine.playback.in_a_row(),
+                engine.playback.holds_autoplay()
+            )))
+        }
+        "heard" if args.is_empty() => {
+            let autoplay_was_held = engine.playback.over();
+            Ok(Command::Output(format!(
+                "in_a_row={} holds_autoplay={} autoplay_was_held={autoplay_was_held}",
+                engine.playback.in_a_row(),
+                engine.playback.holds_autoplay()
+            )))
+        }
+        "status" if args.is_empty() => Ok(Command::Output(format!(
+            "in_a_row={} holds_autoplay={}",
+            engine.playback.in_a_row(),
+            engine.playback.holds_autoplay()
+        ))),
+        "playlist" => {
+            let list_id = required_single_arg(args, "playlist LIST")?;
+            let members = OrderedLists::members(&engine.store, "playlist-song", list_id)
+                .map_err(infallible_error)?;
+            let json_members = members
+                .into_iter()
+                .map(|member| {
+                    let value = serde_json::from_str::<Value>(&member.value)
+                        .unwrap_or(Value::String(member.value));
+                    json!({ "id": member.id, "value": value })
+                })
+                .collect::<Vec<_>>();
+            Ok(Command::Output(
+                serde_json::to_string(&json_members).expect("JSON value serialization cannot fail"),
+            ))
+        }
+        "add" => {
+            let (list_id, member_id, value) = parse_add(args)?;
+            let value = serde_json::from_str::<Value>(value)
+                .map_err(|error| format!("value must be valid JSON: {error}"))?
+                .to_string();
+            let mut members = OrderedLists::members(&engine.store, "playlist-song", list_id)
+                .map_err(infallible_error)?;
+            if let Some(existing) = members.iter_mut().find(|member| member.id == member_id) {
+                existing.value = value;
+            } else {
+                members.push(Member::new(member_id, value));
+            }
+            OrderedLists::set(&mut engine.store, "playlist-song", list_id, &members)
+                .map_err(infallible_error)?;
+            Ok(Command::Output(format!("saved {} songs", members.len())))
+        }
+        "remove" => {
+            let (list_id, member_id) = parse_two_args(args, "remove LIST MEMBER")?;
+            let mut members = OrderedLists::members(&engine.store, "playlist-song", list_id)
+                .map_err(infallible_error)?;
+            let before = members.len();
+            members.retain(|member| member.id != member_id);
+            if members.len() == before {
+                return Err(format!("song {member_id} is not in playlist {list_id}"));
+            }
+            OrderedLists::set(&mut engine.store, "playlist-song", list_id, &members)
+                .map_err(infallible_error)?;
+            Ok(Command::Output(format!("saved {} songs", members.len())))
+        }
+        "reorder" => {
+            let (list_id, member_ids) = parse_reorder(args)?;
+            let current = OrderedLists::members(&engine.store, "playlist-song", list_id)
+                .map_err(infallible_error)?;
+            if member_ids.len() != current.len() {
+                return Err("reorder needs every playlist member exactly once".to_owned());
+            }
+            let mut ordered = Vec::with_capacity(current.len());
+            for id in member_ids {
+                let Some(index) = current.iter().position(|member| member.id == id) else {
+                    return Err(format!("song {id} is not in playlist {list_id}"));
+                };
+                ordered.push(current[index].clone());
+            }
+            if ordered.iter().map(|member| &member.id).collect::<std::collections::HashSet<_>>().len()
+                != current.len()
+            {
+                return Err("reorder needs every playlist member exactly once".to_owned());
+            }
+            OrderedLists::set(&mut engine.store, "playlist-song", list_id, &ordered)
+                .map_err(infallible_error)?;
+            Ok(Command::Output(format!("saved {} songs", ordered.len())))
+        }
+        _ => Err(format!("unknown command or invalid arguments: {line}; type help")),
+    }
+}
+
+fn infallible_error(error: Infallible) -> String {
+    match error {}
+}
+
+fn required_single_arg<'a>(args: &'a str, usage: &str) -> Result<&'a str, String> {
+    if args.is_empty() || args.chars().any(char::is_whitespace) {
+        Err(format!("usage: {usage}"))
+    } else {
+        Ok(args)
+    }
+}
+
+fn parse_add(args: &str) -> Result<(&str, &str, &str), String> {
+    let (list_id, rest) = args
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "usage: add LIST MEMBER JSON".to_owned())?;
+    let rest = rest.trim_start();
+    let (member_id, value) = rest
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "usage: add LIST MEMBER JSON".to_owned())?;
+    let value = value.trim();
+    if list_id.is_empty() || member_id.is_empty() || value.is_empty() {
+        return Err("usage: add LIST MEMBER JSON".to_owned());
+    }
+    Ok((list_id, member_id, value))
+}
+
+fn parse_two_args<'a>(args: &'a str, usage: &str) -> Result<(&'a str, &'a str), String> {
+    let (first, second) = args
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| format!("usage: {usage}"))?;
+    let second = second.trim();
+    if first.is_empty() || second.is_empty() || second.chars().any(char::is_whitespace) {
+        return Err(format!("usage: {usage}"));
+    }
+    Ok((first, second))
+}
+
+fn parse_reorder(args: &str) -> Result<(&str, Vec<&str>), String> {
+    let (list_id, members) = args
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| "usage: reorder LIST MEMBER...".to_owned())?;
+    let members = members.split_whitespace().collect::<Vec<_>>();
+    if list_id.is_empty() || members.is_empty() {
+        return Err("usage: reorder LIST MEMBER...".to_owned());
+    }
+    Ok((list_id, members))
 }
 
 #[cfg(test)]
@@ -69,5 +261,40 @@ mod tests {
 
         assert!(output.contains("in_a_row=3 holds_autoplay=true"));
         assert!(output.contains("in_a_row=0 holds_autoplay=false autoplay_was_held=true"));
+    }
+
+    #[test]
+    fn console_runs_playlist_add_list_reorder_and_remove() {
+        let commands = concat!(
+            "add road-trip first {\"title\":\"First\"}\n",
+            "add road-trip second {\"title\":\"Second\"}\n",
+            "reorder road-trip second first\n",
+            "playlist road-trip\n",
+            "remove road-trip second\n",
+            "playlist road-trip\n",
+            "quit\n"
+        );
+        let mut output = Vec::new();
+        run(commands.as_bytes(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert!(output.contains(
+            r#"[{"id":"second","value":{"title":"Second"}},{"id":"first","value":{"title":"First"}}]"#
+        ));
+        assert!(output.contains(r#"[{"id":"first","value":{"title":"First"}}]"#));
+    }
+
+    #[test]
+    fn console_rejects_an_incomplete_reorder() {
+        let commands = concat!(
+            "add road-trip first {\"title\":\"First\"}\n",
+            "add road-trip second {\"title\":\"Second\"}\n",
+            "reorder road-trip first\n",
+            "quit\n"
+        );
+        let mut output = Vec::new();
+        run(commands.as_bytes(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("error: reorder needs every playlist member exactly once"));
     }
 }

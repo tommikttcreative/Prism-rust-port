@@ -720,6 +720,7 @@ name = "prism-cli"
 version = "0.1.0"
 dependencies = [
  "prism-core",
+ "serde_json",
 ]
 
 [[package]]

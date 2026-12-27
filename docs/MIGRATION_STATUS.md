@@ -26,6 +26,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
+| Ordered playlist sync rules | Complete |
 | Android target build automation | Workflow added; local NDK not available |
 | Windows target build automation | Workflow added; local x64 Windows GNU executable built |
 
@@ -40,8 +41,19 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (4 core tests plus SQLite test).
+- Local verification: Rust formatting, Clippy and workspace tests pass (12 core tests, 3 CLI tests, 1 storage test).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
+
+## Second port
+
+**Ordered playlist merge rules:** implemented in `rust/crates/prism-core/src/sync.rs`.
+
+- Ported Kotlin `OrderedLists` operations: membership/value separation, `set`, `rebase`, order-item writing, and deterministic resolution.
+- Preserved canonical JSON equality, including key ordering, omitted null object properties and numeric normalization.
+- Added six focused tests for resolution, tombstones/missing values, set/reorder/removal, rebase, canonical values and ID handling.
+- The `prism-engine` console now exercises playlist add/list/remove/reorder against the Rust implementation.
+- Kotlin/Rust side-by-side output comparison remains pending because the Kotlin Gradle build cannot resolve its Android Gradle plugin in this environment.
+- This does not port the surrounding sync exchange protocol, storage format or device networking.
 
 ## Remaining Kotlin dependencies
 

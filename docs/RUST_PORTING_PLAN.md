@@ -44,8 +44,9 @@ The Android module has 13 Room database versions; the desktop module carries the
 - Added a root Cargo workspace.
 - Added `prism-core`, `prism-cli`, `prism-net`, `prism-storage`, and `prism-bindings`.
 - Ported `RefusalRun` with Kotlin-equivalent tests and a parity fixture.
+- Ported ordered playlist membership, value updates, ordering, rebase behavior and JSON canonical comparison from `core/sync/OrderedLists.kt`.
 - Established UniFFI exports, Reqwest HTTP foundation, and bundled SQLite storage.
-- Built `prism-engine.exe` for Windows x64. It is a developer diagnostic console for the migrated playback state machine, not a complete music player.
+- Built `prism-engine.exe` for Windows x64. The developer console exercises refusal handling and in-memory playlist add/list/remove/reorder behavior; it is not a complete music player.
 
 Build the Windows executable from the repository root:
 
@@ -53,7 +54,7 @@ Build the Windows executable from the repository root:
 cargo build --release -p prism-cli --target x86_64-pc-windows-gnu
 ```
 
-The result is `target/x86_64-pc-windows-gnu/release/prism-engine.exe`. Type `help` to see the supported diagnostic commands.
+The result is `target/x86_64-pc-windows-gnu/release/prism-engine.exe`. Type `help` to see the supported console commands. Playlist state is in-memory and is discarded when the process exits.
 
 ## Next concrete port
 

@@ -7,7 +7,7 @@ Status values: **Not started**, **In progress**, **Parity pending**, **Parity ve
 | Playback | YouTube Music integration | Not started | InnerTube and NewPipe behavior remain Kotlin |
 | Playback | Stream extraction and resolution | Not started | JavaScript solver and parser adapters remain Kotlin |
 | Playback | Authentication | Not started | Account/secrets remain platform/Kotlin |
-| Playback | Queue management | In progress | `RefusalRun` ported; list/queue merge logic not yet ported |
+| Playback | Queue management | In progress | `RefusalRun` and ordered playlist merge logic ported; runtime playback queue remains Kotlin |
 | Playback | Search, playlists, albums | Not started | Kotlin engine is primary |
 | Playback | Playback history | Not started | Room schema is current source of truth |
 | Playback | Local music files | Kotlin retained | Android and desktop file APIs remain platform code |
@@ -23,7 +23,8 @@ Status values: **Not started**, **In progress**, **Parity pending**, **Parity ve
 | Smart | Animated covers/Canvas | Kotlin retained | UI/platform implementation remains |
 | Connectivity | Chromecast/Cast | Kotlin retained | Android/desktop platform integration |
 | Connectivity | Listen Together/party links | Not started | Pure clocks and protocol need parity tests |
-| Connectivity | Device sync/discovery/handoff | Not started | Sync engine next; platform discovery remains Kotlin |
+| Connectivity | Playlist sync merge rules | Parity pending | Ordered membership, value, order and rebase logic ported and tested; Kotlin/Rust output comparison and sync protocol remain |
+| Connectivity | Device sync/discovery/handoff | In progress | Merge rules ported; sync protocol, persistence and platform discovery remain Kotlin |
 | Connectivity | Web remote | Kotlin retained | HTTP/WebSocket platform implementation remains |
 | Platform | Android MediaSession/lock screen/Auto/TV | Kotlin retained | Compose and Android APIs remain |
 | Platform | Notifications/background playback | Kotlin retained | Android services remain |
