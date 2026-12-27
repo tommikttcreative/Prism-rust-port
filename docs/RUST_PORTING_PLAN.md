@@ -42,9 +42,18 @@ The Android module has 13 Room database versions; the desktop module carries the
 ## Current milestone
 
 - Added a root Cargo workspace.
-- Added `prism-core`, `prism-net`, `prism-storage`, and `prism-bindings`.
+- Added `prism-core`, `prism-cli`, `prism-net`, `prism-storage`, and `prism-bindings`.
 - Ported `RefusalRun` with Kotlin-equivalent tests and a parity fixture.
 - Established UniFFI exports, Reqwest HTTP foundation, and bundled SQLite storage.
+- Built `prism-engine.exe` for Windows x64. It is a developer diagnostic console for the migrated playback state machine, not a complete music player.
+
+Build the Windows executable from the repository root:
+
+```sh
+cargo build --release -p prism-cli --target x86_64-pc-windows-gnu
+```
+
+The result is `target/x86_64-pc-windows-gnu/release/prism-engine.exe`. Type `help` to see the supported diagnostic commands.
 
 ## Next concrete port
 

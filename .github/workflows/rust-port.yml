@@ -25,6 +25,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Build Linux diagnostic executable
+        run: cargo build --workspace --release
+      - name: Package Linux diagnostic executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-engine-linux
+          path: target/release/prism-engine
 
   rust-windows:
     runs-on: windows-latest
@@ -35,7 +42,12 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows native library
-        run: cargo build --workspace --target x86_64-pc-windows-msvc
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+      - name: Package Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: prism-engine-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/prism-engine.exe
 
   rust-android:
     runs-on: ubuntu-latest

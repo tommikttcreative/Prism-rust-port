@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "rust/crates/prism-core",
+    "rust/crates/prism-cli",
     "rust/crates/prism-net",
     "rust/crates/prism-storage",
     "rust/crates/prism-bindings",

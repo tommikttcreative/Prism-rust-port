@@ -25,8 +25,9 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | UniFFI bindings crate | Complete |
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
+| CLI diagnostic executable | Complete |
 | Android target build automation | Workflow added; local NDK not available |
-| Windows target build automation | Workflow added; local Windows runner target not available |
+| Windows target build automation | Workflow added; local x64 Windows GNU executable built |
 
 ## First port
 
@@ -37,6 +38,8 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - Rust source: `rust/crates/prism-core/src/playback.rs`
 - Rust tests: ten-refusal reset, autoplay hold, and reset behavior
 - UniFFI: exported by `rust/crates/prism-bindings`
+- Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
+- Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
 - Local verification: Rust formatting, Clippy and workspace tests pass (4 core tests plus SQLite test).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
