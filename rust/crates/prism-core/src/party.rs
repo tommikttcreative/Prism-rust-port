@@ -145,6 +145,143 @@ impl PartyPlan {
     }
 }
 
+pub struct PartyLinkFound {
+    pub plan: Option<PartyPlan>,
+}
+
+pub struct PartyLink;
+
+impl PartyLink {
+    pub const MAX_TEXT: usize = 20_000;
+    const MARK: &str = "prism-party";
+
+    pub fn of(plan: &PartyPlan) -> Option<String> {
+        let packed = plan.pack()?;
+        Some(format!(
+            "https://music.youtube.com/watch?v={}#{}={packed}",
+            plan.songs.first()?.id,
+            Self::MARK
+        ))
+    }
+
+    pub fn find_in(text: Option<&str>, now_ms: i64) -> Option<PartyLinkFound> {
+        let text = text?.chars().take(Self::MAX_TEXT).collect::<String>();
+        let bytes = text.as_bytes();
+        let mut search_from = 0;
+
+        while search_from < bytes.len() {
+            let (start, scheme_len) = find_scheme(bytes, search_from)?;
+            let authority_start = start + scheme_len;
+            let Some(slash) = bytes[authority_start..]
+                .iter()
+                .position(|byte| *byte == b'/')
+                .map(|offset| authority_start + offset)
+            else {
+                search_from = authority_start;
+                continue;
+            };
+            let host = std::str::from_utf8(&bytes[authority_start..slash]).ok()?;
+            if is_youtube_host(host) {
+                if let Some(packed) = find_party_payload(bytes, slash + 1) {
+                    return Some(PartyLinkFound {
+                        plan: PartyPlan::read_packed(packed, now_ms),
+                    });
+                }
+            }
+            search_from = authority_start;
+        }
+        None
+    }
+}
+
+fn find_scheme(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let remaining = bytes.get(from..)?;
+    for (offset, byte) in remaining.iter().enumerate() {
+        if *byte != b'h' && *byte != b'H' {
+            continue;
+        }
+        let start = from + offset;
+        if starts_ascii_case(bytes, start, b"https://") {
+            return Some((start, 8));
+        }
+        if starts_ascii_case(bytes, start, b"http://") {
+            return Some((start, 7));
+        }
+    }
+    None
+}
+
+fn find_party_payload(bytes: &[u8], mut pos: usize) -> Option<&str> {
+    while pos < bytes.len() {
+        if starts_ascii_case(bytes, pos, b"#prism-party") {
+            pos += 1 + PartyLink::MARK.len();
+        } else if starts_ascii_case(bytes, pos, b"%23prism-party") {
+            pos += 3 + PartyLink::MARK.len();
+        } else {
+            let width = match bytes[pos] {
+                0x00..=0x7f => 1,
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return None,
+            };
+            let character = std::str::from_utf8(bytes.get(pos..pos + width)?)
+                .ok()?
+                .chars()
+                .next()?;
+            if character.is_whitespace() || character == '#' {
+                return None;
+            }
+            pos += character.len_utf8();
+            continue;
+        }
+
+        if starts_ascii_case(bytes, pos, b"=") {
+            pos += 1;
+        } else if starts_ascii_case(bytes, pos, b"%3d") {
+            pos += 3;
+        } else {
+            return None;
+        }
+        let payload_start = pos;
+        while pos < bytes.len() && is_base64_url_byte(bytes[pos]) {
+            pos += 1;
+        }
+        return std::str::from_utf8(bytes.get(payload_start..pos)?).ok();
+    }
+    None
+}
+
+fn starts_ascii_case(bytes: &[u8], offset: usize, expected: &[u8]) -> bool {
+    bytes
+        .get(offset..offset.saturating_add(expected.len()))
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+}
+
+fn is_base64_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    ["youtube.com", "youtu.be"].iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(&format!(".{domain}"))
+                .is_some_and(|prefix| !prefix.is_empty())
+    })
+}
+
 fn youtube_id_bits(id: &str) -> Option<u64> {
     if id.len() != 11 {
         return None;
@@ -357,5 +494,77 @@ mod tests {
             ..plan
         };
         assert!(invalid_id.pack().is_none());
+    }
+
+    #[test]
+    fn party_links_are_extracted_from_supported_urls_and_messages() {
+        let plan = PartyPlan {
+            start_ms: 1_800_000_000_000,
+            songs: vec![
+                PlannedSong {
+                    id: "AAAAAAAAAAA".to_owned(),
+                    seconds: 30,
+                },
+                PlannedSong {
+                    id: "__________8".to_owned(),
+                    seconds: 60,
+                },
+            ],
+        };
+        let link = PartyLink::of(&plan).unwrap();
+        assert!(link.starts_with("https://music.youtube.com/watch?v=AAAAAAAAAAA#prism-party="));
+        assert_eq!(
+            PartyLink::find_in(Some(&link), plan.start_ms).unwrap().plan,
+            Some(plan.clone())
+        );
+        assert_eq!(
+            PartyLink::find_in(Some(&format!("Join me: ({link})")), plan.start_ms)
+                .unwrap()
+                .plan,
+            Some(plan.clone())
+        );
+        let escaped = link
+            .replace('#', "%23")
+            .replace("prism-party=", "prism-party%3D");
+        assert_eq!(
+            PartyLink::find_in(Some(&escaped), plan.start_ms)
+                .unwrap()
+                .plan,
+            Some(plan.clone())
+        );
+        assert_eq!(
+            PartyLink::find_in(
+                Some(&link.replace("music.youtube.com", "www.youtube.com")),
+                plan.start_ms
+            )
+            .unwrap()
+            .plan,
+            Some(plan)
+        );
+    }
+
+    #[test]
+    fn party_link_extraction_rejects_other_hosts_and_bounds_hostile_text() {
+        let link = "https://music.youtube.com/watch?v=AAAAAAAAAAA#prism-party=";
+        for host in [
+            "example.com",
+            "evilyoutube.com",
+            "youtube.com.example.com",
+            "youtube.com:443",
+            "bad..youtube.com",
+        ] {
+            assert!(PartyLink::find_in(
+                Some(&link.replace("music.youtube.com", host)),
+                1_800_000_000_000
+            )
+            .is_none());
+        }
+        assert!(PartyLink::find_in(None, 1_800_000_000_000).is_none());
+        assert!(PartyLink::find_in(Some(""), 1_800_000_000_000).is_none());
+        assert!(PartyLink::find_in(
+            Some(&"https://music.youtube.com/".repeat(100_000)),
+            1_800_000_000_000
+        )
+        .is_none());
     }
 }
