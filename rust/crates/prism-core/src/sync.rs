@@ -380,6 +380,57 @@ pub fn well_formed_sync_change(change: &Change, now_ms: i64, max_future_ms: i64)
             .is_none_or(|value| json_string_size(value) <= MAX_INCOMING_VALUE_BYTES)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncBatchPartition {
+    pub usable: Vec<Change>,
+    pub counted: Vec<Change>,
+    pub vector: BTreeMap<String, i64>,
+    pub skipped: usize,
+}
+
+pub fn partition_sync_batch_changes(
+    batch: &SyncBatch,
+    local_device: &str,
+    now_ms: i64,
+    max_future_ms: i64,
+) -> SyncBatchPartition {
+    let mut usable = Vec::with_capacity(batch.changes.len());
+    let mut counted = Vec::with_capacity(batch.changes.len());
+    let mut skipped = 0;
+    for change in &batch.changes {
+        if well_formed_sync_change(change, now_ms, max_future_ms) {
+            usable.push(change.clone());
+        } else {
+            skipped += 1;
+            if change.seq > 0
+                && !change.stamp.device.trim().is_empty()
+                && utf16_length(&change.stamp.device) <= MAX_DEVICE_ID_UTF16_UNITS
+                && change.stamp.device != local_device
+            {
+                counted.push(change.clone());
+            }
+        }
+    }
+    counted.extend(usable.iter().cloned());
+    let vector = batch
+        .seen
+        .iter()
+        .filter(|(device, sequence)| {
+            !device.trim().is_empty()
+                && utf16_length(device) <= MAX_DEVICE_ID_UTF16_UNITS
+                && **sequence >= 0
+        })
+        .map(|(device, sequence)| (device.clone(), *sequence))
+        .collect();
+
+    SyncBatchPartition {
+        usable,
+        counted,
+        vector,
+        skipped,
+    }
+}
+
 fn utf16_length(value: &str) -> usize {
     value.encode_utf16().count()
 }
@@ -1402,6 +1453,49 @@ mod tests {
         invalid = change.clone();
         invalid.value = Some("x".repeat(MAX_INCOMING_VALUE_BYTES + 1));
         assert!(!well_formed_sync_change(&invalid, 100, 10));
+    }
+
+    #[test]
+    fn batch_partition_counts_skipped_remote_changes_but_not_local_or_invalid_origins() {
+        let make_change = |seq, device: &str, wall| Change {
+            seq,
+            kind: "playlist".to_owned(),
+            id: format!("item-{seq}"),
+            stamp: Stamp {
+                wall,
+                counter: 0,
+                device: device.to_owned(),
+            },
+            value: Some("value".to_owned()),
+        };
+        let batch = SyncBatch {
+            device: "peer".to_owned(),
+            changes: vec![
+                make_change(1, "peer", 100),
+                make_change(2, "peer", 111),
+                make_change(3, "phone", 111),
+                make_change(4, " ", 111),
+                make_change(0, "peer", 111),
+            ],
+            seen: BTreeMap::from([
+                ("peer".to_owned(), 5),
+                ("".to_owned(), 3),
+                ("invalid".to_owned(), -1),
+                ("\u{10000}".repeat(33), 2),
+            ]),
+            protocol: SyncHello::PROTOCOL,
+            answers: Some("hello".to_owned()),
+            more: false,
+            your_head: None,
+        };
+
+        let partition = partition_sync_batch_changes(&batch, "phone", 100, 10);
+        assert_eq!(partition.skipped, 4);
+        assert_eq!(partition.usable.len(), 1);
+        assert_eq!(partition.counted.len(), 2);
+        assert_eq!(partition.counted[0].seq, 2);
+        assert_eq!(partition.counted[1].seq, 1);
+        assert_eq!(partition.vector, BTreeMap::from([("peer".to_owned(), 5)]));
     }
 
     #[test]

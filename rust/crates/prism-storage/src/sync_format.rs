@@ -1,5 +1,7 @@
 use crate::{Frames, SyncStorage};
-use prism_core::sync::{Change, Head, ItemKey, Stamp};
+use prism_core::sync::{
+    change_wins, partition_sync_batch_changes, Change, Head, ItemKey, Stamp, SyncBatch,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
@@ -8,6 +10,23 @@ pub const SYNC_SNAPSHOT_FORMAT: i32 = 2;
 pub const RETIRED_KIND: &str = "_retired";
 pub const TOMBSTONE_KEEP_MS: i64 = 400 * 24 * 60 * 60 * 1_000;
 const MAX_DEVICE_ID_UTF16_UNITS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncBatchPlan {
+    pub winners: Vec<Change>,
+    pub raise: BTreeMap<String, i64>,
+    pub retired_progress: BTreeMap<String, i64>,
+    pub retired_ids: BTreeSet<String>,
+    pub skipped: usize,
+    pub proof: bool,
+    pub evidence: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncBatchPlanError {
+    #[error("too many devices")]
+    TooManyDevices,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -330,6 +349,156 @@ pub struct SyncRecoveredState {
 }
 
 impl SyncRecoveredState {
+    /// Plans stateful batch decisions after envelope validation; this does not mutate or persist state.
+    pub fn plan_batch(
+        &self,
+        batch: &SyncBatch,
+        now_ms: i64,
+        max_future_ms: i64,
+        max_retired: usize,
+        max_devices: usize,
+    ) -> Result<SyncBatchPlan, SyncBatchPlanError> {
+        let mut partition =
+            partition_sync_batch_changes(batch, &self.device, now_ms, max_future_ms);
+        let mut room = max_retired.saturating_sub(
+            self.items
+                .values()
+                .filter(|change| change.kind == RETIRED_KIND && change.value.is_some())
+                .count(),
+        );
+        let mut marker_skips = 0;
+        partition.usable.retain(|change| {
+            let new_marker = change.kind == RETIRED_KIND
+                && change.value.is_some()
+                && self
+                    .items
+                    .get(&change.key())
+                    .is_none_or(|current| current.value.is_none());
+            if !new_marker {
+                return true;
+            }
+            if room == 0 {
+                marker_skips += 1;
+                false
+            } else {
+                room -= 1;
+                true
+            }
+        });
+        partition.skipped += marker_skips;
+
+        let mut live = self.live_ids(now_ms);
+        live.insert(batch.device.clone());
+        let mut retired_ids = self.retired_ids.clone();
+        for change in &partition.usable {
+            if change.kind == RETIRED_KIND
+                && change.value.is_some()
+                && change.id != self.device
+                && !live.contains(&change.id)
+            {
+                retired_ids.insert(change.id.clone());
+            }
+        }
+
+        let mut devices = self.seen.keys().cloned().collect::<BTreeSet<_>>();
+        devices.extend(
+            partition
+                .counted
+                .iter()
+                .map(|change| change.stamp.device.clone()),
+        );
+        if !batch.more {
+            devices.extend(partition.vector.keys().cloned());
+        }
+        devices.retain(|device| !retired_ids.contains(device));
+        if devices.len() > max_devices {
+            return Err(SyncBatchPlanError::TooManyDevices);
+        }
+
+        let mut raise = BTreeMap::new();
+        let mut retired_progress = BTreeMap::new();
+        for change in &partition.counted {
+            if retired_ids.contains(&change.stamp.device) {
+                retired_progress
+                    .entry(change.stamp.device.clone())
+                    .and_modify(|sequence: &mut i64| *sequence = (*sequence).max(change.seq))
+                    .or_insert(change.seq);
+            } else {
+                let floor = self
+                    .seen
+                    .get(&change.stamp.device)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(raise.get(&change.stamp.device).copied().unwrap_or(0));
+                if change.seq > floor {
+                    raise.insert(change.stamp.device.clone(), change.seq);
+                }
+            }
+        }
+
+        let mut winners: Vec<Change> = Vec::new();
+        let mut winner_indices = BTreeMap::new();
+        let mut proof = false;
+        for change in &partition.usable {
+            if change.stamp.device == self.device
+                && (change.seq > self.seen.get(&self.device).copied().unwrap_or(0)
+                    || (self.items.get(&change.key()) != Some(change)
+                        && change_wins(change, self.items.get(&change.key()))))
+            {
+                proof = true;
+            }
+            let key = change.key();
+            let existing_index = winner_indices.get(&key).copied();
+            let current = existing_index
+                .map(|index| &winners[index])
+                .or_else(|| self.items.get(&key));
+            if change_wins(change, current) {
+                if let Some(index) = existing_index {
+                    winners[index] = change.clone();
+                } else {
+                    winner_indices.insert(key, winners.len());
+                    winners.push(change.clone());
+                }
+            }
+        }
+
+        let mut evidence = batch
+            .your_head
+            .as_ref()
+            .zip(self.heads.get(&self.device))
+            .is_some_and(|(given, mine)| given.seq == mine.seq && given != mine);
+        if !batch.more {
+            if partition.vector.get(&self.device).copied().unwrap_or(0)
+                > self.seen.get(&self.device).copied().unwrap_or(0)
+            {
+                evidence = true;
+            }
+            for (device, sequence) in &partition.vector {
+                if !retired_ids.contains(device) {
+                    let floor = self
+                        .seen
+                        .get(device)
+                        .copied()
+                        .unwrap_or(0)
+                        .max(raise.get(device).copied().unwrap_or(0));
+                    if *sequence > floor {
+                        raise.insert(device.clone(), *sequence);
+                    }
+                }
+            }
+        }
+
+        Ok(SyncBatchPlan {
+            winners,
+            raise,
+            retired_progress,
+            retired_ids,
+            skipped: partition.skipped,
+            proof,
+            evidence,
+        })
+    }
+
     fn new(device: String) -> Self {
         Self {
             device,
@@ -955,6 +1124,71 @@ mod tests {
         assert!(matches!(
             empty().restore_state(|| long_device, 0),
             Err(SyncStateRecoveryError::BadDeviceId)
+        ));
+    }
+
+    #[test]
+    fn batch_plan_applies_marker_and_device_limits_and_resolves_winners() {
+        let mut state = SyncRecoveredState::new("phone".to_owned());
+        state.seen.insert("phone".to_owned(), 1);
+        let existing = Change {
+            seq: 1,
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+            stamp: Stamp {
+                wall: 50,
+                counter: 0,
+                device: "peer".to_owned(),
+            },
+            value: Some("old".to_owned()),
+        };
+        state.items.insert(existing.key(), existing.clone());
+
+        let incoming = |seq, kind: &str, id: &str, wall, value: Option<&str>| Change {
+            seq,
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            stamp: Stamp {
+                wall,
+                counter: 0,
+                device: "peer".to_owned(),
+            },
+            value: value.map(str::to_owned),
+        };
+        let batch = SyncBatch {
+            device: "peer".to_owned(),
+            changes: vec![
+                incoming(3, "playlist", "favorites", 60, Some("winner")),
+                incoming(5, "playlist", "favorites", 40, Some("loser")),
+                incoming(2, "playlist", "future", 1_000, Some("skipped")),
+                incoming(4, RETIRED_KIND, "old-device", 70, Some("1")),
+                incoming(6, "playlist", "z-key", 61, Some("first")),
+                incoming(7, "playlist", "a-key", 62, Some("second")),
+                incoming(8, "playlist", "z-key", 63, Some("replacement")),
+            ],
+            seen: BTreeMap::from([("phone".to_owned(), 2), ("peer".to_owned(), 5)]),
+            protocol: 2,
+            answers: Some("hello".to_owned()),
+            more: false,
+            your_head: None,
+        };
+
+        let plan = state.plan_batch(&batch, 100, 10, 0, 2).unwrap();
+        assert_eq!(plan.winners.len(), 3);
+        assert_eq!(plan.winners[0].value.as_deref(), Some("winner"));
+        assert_eq!(plan.winners[1].id, "z-key");
+        assert_eq!(plan.winners[1].value.as_deref(), Some("replacement"));
+        assert_eq!(plan.winners[2].id, "a-key");
+        assert_eq!(plan.skipped, 2);
+        assert_eq!(
+            plan.raise,
+            BTreeMap::from([("peer".to_owned(), 8), ("phone".to_owned(), 2)])
+        );
+        assert!(plan.retired_ids.is_empty());
+        assert!(plan.evidence);
+        assert!(matches!(
+            state.plan_batch(&batch, 100, 10, 0, 1),
+            Err(SyncBatchPlanError::TooManyDevices)
         ));
     }
 

@@ -143,10 +143,10 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 ## Twelfth port
 
-**Sync-batch preflight:** Rust validates protocol compatibility, recent-hello answers, page change/device/byte caps, device and peer-key lengths, and incoming change shape, clock skew and encoded value size using Kotlin-compatible UTF-16 and JSON-size rules. The envelope and change-shape checks are exported through UniFFI.
+**Sync-batch preflight and planning:** Rust validates protocol compatibility, recent-hello answers, page change/device/byte caps, device and peer-key lengths, and incoming change shape, clock skew and encoded value size using Kotlin-compatible UTF-16 and JSON-size rules. Its store planner partitions usable changes from skipped-but-counted remote changes, applies retired-marker and device-count caps, resolves winning changes, and calculates seen-vector updates and clash evidence. The envelope and change-shape checks are exported through UniFFI.
 
 - Added boundary tests for protocol and batch caps, future clocks, counter bounds, supplementary Unicode ids, and JSON escaping.
-- Stateful page application, retired-marker budgets, peer eviction and store-cap decisions remain Kotlin.
+- Durable stateful page application, peer eviction, exact store-cap decisions, exchange tracking and re-identification remain Kotlin.
 
 ## Remaining Kotlin dependencies
 
