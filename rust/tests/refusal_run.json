@@ -1,0 +1,11 @@
+{
+  "actions": [
+    "refused",
+    "refused",
+    "refused",
+    "over"
+  ],
+  "held_after": false,
+  "stopped_after_tenth": false,
+  "count_after_over": 0
+}
