@@ -1,3 +1,4 @@
+pub mod party;
 pub mod playback;
 pub mod sync;
 
