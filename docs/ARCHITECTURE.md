@@ -27,7 +27,7 @@ Android keeps Media3, MediaSession, MediaBrowser, Android Auto/TV, WorkManager, 
 
 ## Interoperability
 
-UniFFI is the primary Kotlin ABI. The Rust object API is kept small and serializable. JNI remains available for Android-specific fallback or platform integrations where UniFFI is not suitable. Existing Kotlin implementations stay active until Rust output, persistence and platform behavior are verified.
+UniFFI is the primary Kotlin ABI. Party-link construction, extraction and timing are exposed as Rust records/functions; the existing Kotlin UI and HTTP adapters are not yet switched to them. JNI remains available for Android-specific fallback or platform integrations where UniFFI is not suitable. Existing Kotlin implementations stay active until Rust output, persistence and platform behavior are verified.
 
 ## Storage
 

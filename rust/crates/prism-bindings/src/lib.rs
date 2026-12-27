@@ -1,5 +1,106 @@
 use std::sync::{Arc, Mutex};
 
+#[derive(uniffi::Record)]
+pub struct PartySong {
+    pub id: String,
+    pub seconds: u32,
+}
+
+#[derive(uniffi::Record)]
+pub struct PartyDetails {
+    pub start_ms: i64,
+    pub length_ms: i64,
+    pub end_ms: i64,
+    pub songs: Vec<PartySong>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PartyLinkResult {
+    pub plan: Option<PartyDetails>,
+}
+
+#[derive(uniffi::Record)]
+pub struct PartyPosition {
+    pub state: String,
+    pub index: Option<u32>,
+    pub position_ms: Option<i64>,
+    pub left_ms: Option<i64>,
+    pub in_ms: Option<i64>,
+}
+
+fn core_plan(start_ms: i64, songs: Vec<PartySong>) -> prism_core::party::PartyPlan {
+    prism_core::party::PartyPlan {
+        start_ms,
+        songs: songs
+            .into_iter()
+            .map(|song| prism_core::party::PlannedSong {
+                id: song.id,
+                seconds: song.seconds,
+            })
+            .collect(),
+    }
+}
+
+fn party_details(plan: prism_core::party::PartyPlan) -> PartyDetails {
+    PartyDetails {
+        start_ms: plan.start_ms,
+        length_ms: plan.length_ms(),
+        end_ms: plan.end_ms(),
+        songs: plan
+            .songs
+            .into_iter()
+            .map(|song| PartySong {
+                id: song.id,
+                seconds: song.seconds,
+            })
+            .collect(),
+    }
+}
+
+#[uniffi::export]
+pub fn create_party_link(start_ms: i64, songs: Vec<PartySong>) -> Option<String> {
+    prism_core::party::PartyLink::of(&core_plan(start_ms, songs))
+}
+
+#[uniffi::export]
+pub fn find_party_link(text: Option<String>, now_ms: i64) -> Option<PartyLinkResult> {
+    prism_core::party::PartyLink::find_in(text.as_deref(), now_ms).map(|found| PartyLinkResult {
+        plan: found.plan.map(party_details),
+    })
+}
+
+#[uniffi::export]
+pub fn party_position(start_ms: i64, songs: Vec<PartySong>, now_ms: i64) -> PartyPosition {
+    let plan = core_plan(start_ms, songs);
+    match plan.where_at(now_ms) {
+        prism_core::party::PartyWhere::Waiting { in_ms } => PartyPosition {
+            state: "waiting".to_owned(),
+            index: None,
+            position_ms: None,
+            left_ms: None,
+            in_ms: Some(in_ms),
+        },
+        prism_core::party::PartyWhere::On {
+            index,
+            position_ms,
+            left_ms,
+        } => PartyPosition {
+            state: "on".to_owned(),
+            index: u32::try_from(index).ok(),
+            position_ms: Some(position_ms),
+            left_ms: Some(left_ms),
+            in_ms: None,
+        },
+        prism_core::party::PartyWhere::Over => PartyPosition {
+            state: "over".to_owned(),
+            index: None,
+            position_ms: None,
+            left_ms: None,
+            in_ms: None,
+        },
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct RefusalRun {
     inner: Mutex<prism_core::RefusalRun>,
@@ -31,6 +132,54 @@ impl RefusalRun {
 
     pub fn over(&self) -> bool {
         self.inner.lock().expect("refusal run lock").over()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn songs() -> Vec<PartySong> {
+        vec![
+            PartySong {
+                id: "AAAAAAAAAAA".to_owned(),
+                seconds: 30,
+            },
+            PartySong {
+                id: "__________8".to_owned(),
+                seconds: 60,
+            },
+        ]
+    }
+
+    #[test]
+    fn party_link_and_position_are_exposed_through_the_ffi_api() {
+        let start_ms = 1_800_000_000_000;
+        let link = create_party_link(start_ms, songs()).unwrap();
+        let result = find_party_link(Some(link), start_ms + 1_000).unwrap();
+        let plan = result.plan.unwrap();
+        assert_eq!(plan.start_ms, start_ms);
+        assert_eq!(plan.length_ms, 90_000);
+        assert_eq!(plan.end_ms, start_ms + 90_000);
+        assert_eq!(plan.songs.len(), 2);
+
+        let position = party_position(start_ms, songs(), start_ms + 31_000);
+        assert_eq!(position.state, "on");
+        assert_eq!(position.index, Some(1));
+        assert_eq!(position.position_ms, Some(1_000));
+        assert_eq!(position.left_ms, Some(59_000));
+    }
+
+    #[test]
+    fn ffi_distinguishes_no_party_link_from_an_unreadable_party_link() {
+        let now_ms = 1_800_000_000_000;
+        assert!(find_party_link(Some("ordinary YouTube link".to_owned()), now_ms).is_none());
+        let found = find_party_link(
+            Some("https://music.youtube.com/watch?v=AAAAAAAAAAA#prism-party=".to_owned()),
+            now_ms,
+        )
+        .unwrap();
+        assert!(found.plan.is_none());
     }
 }
 

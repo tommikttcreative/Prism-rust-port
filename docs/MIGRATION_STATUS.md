@@ -23,6 +23,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Cargo workspace | Complete |
 | Rust formatting and workspace tests | Complete |
 | UniFFI bindings crate | Complete |
+| Party-link UniFFI API | Complete; Kotlin application integration pending |
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
@@ -47,7 +48,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (35 core tests, 4 CLI tests, 4 storage tests).
+- Local verification: Rust formatting, Clippy and workspace tests pass (2 bindings tests, 35 core tests, 4 CLI tests, 4 storage tests).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -101,6 +102,13 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - Snapshot replacement writes and syncs a temporary file before an atomic replacement; log appends are synced before returning.
 - Ported the big-endian length/CRC-32 frame format and torn-tail recovery, with round-trip, corruption, truncation, and file persistence tests.
 - The Kotlin sync-store snapshot serialization, log event model, replay/compaction logic and peer transport remain Kotlin; the Rust storage layer is not yet wired into the app.
+
+## Eighth port
+
+**Party-link Kotlin ABI:** the Rust party-link creation, message extraction and current-plan timing functions are exported from `prism-bindings` with UniFFI records.
+
+- Added FFI tests for link round trips, party position and the distinction between no party link and an unreadable one.
+- The Kotlin application does not yet call these functions; the existing implementation remains active until generated bindings are integrated and parity-verified.
 
 ## Remaining Kotlin dependencies
 
