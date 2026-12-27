@@ -24,6 +24,10 @@ pub struct PartyPlan {
 }
 
 impl PartyPlan {
+    pub const MIN_SONGS: usize = 2;
+    pub const MAX_SONGS: usize = 50;
+    pub const MAX_SECONDS: u32 = u16::MAX as u32;
+
     pub fn length_ms(&self) -> i64 {
         self.songs.iter().fold(0_i64, |length, song| {
             length.saturating_add(i64::from(song.seconds).saturating_mul(1_000))
@@ -62,6 +66,154 @@ impl PartyPlan {
 
         PartyWhere::Over
     }
+
+    pub fn pack(&self) -> Option<String> {
+        if !(Self::MIN_SONGS..=Self::MAX_SONGS).contains(&self.songs.len())
+            || self.start_ms < 0
+            || self.start_ms % 1_000 != 0
+        {
+            return None;
+        }
+        let start = u64::try_from(self.start_ms / 1_000).ok()?;
+        if start > 0xff_ffff_ffff {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(11 + 10 * self.songs.len());
+        bytes.push(1);
+        bytes.push((start >> 32) as u8);
+        bytes.extend_from_slice(&(start as u32).to_be_bytes());
+        bytes.push(self.songs.len() as u8);
+        for song in &self.songs {
+            if !(1..=Self::MAX_SECONDS).contains(&song.seconds) {
+                return None;
+            }
+            bytes.extend_from_slice(&youtube_id_bits(&song.id)?.to_be_bytes());
+            bytes.extend_from_slice(&(song.seconds as u16).to_be_bytes());
+        }
+        let checksum = crc32(&bytes);
+        bytes.extend_from_slice(&checksum.to_be_bytes());
+        Some(base64_url_encode(&bytes))
+    }
+
+    pub fn read_packed(packed: &str, now_ms: i64) -> Option<Self> {
+        if packed.len() > ((11 + 10 * Self::MAX_SONGS) * 4 / 3 + 2) {
+            return None;
+        }
+        let bytes = base64_url_decode(packed)?;
+        if bytes.len() < 11 || bytes[0] != 1 {
+            return None;
+        }
+        let start_seconds = (u64::from(bytes[1]) << 32)
+            | u64::from(u32::from_be_bytes(bytes.get(2..6)?.try_into().ok()?));
+        let count = usize::from(bytes[6]);
+        if !(Self::MIN_SONGS..=Self::MAX_SONGS).contains(&count) || bytes.len() != 11 + 10 * count {
+            return None;
+        }
+        let checksum_at = bytes.len() - 4;
+        let expected_checksum = u32::from_be_bytes(bytes[checksum_at..].try_into().ok()?);
+        if crc32(&bytes[..checksum_at]) != expected_checksum {
+            return None;
+        }
+
+        const FIRST_START_S: u64 = 1_796_083_200;
+        const MAX_AHEAD_MS: i64 = 366 * 24 * 60 * 60 * 1_000;
+        if start_seconds < FIRST_START_S {
+            return None;
+        }
+        let start_ms = i64::try_from(start_seconds.checked_mul(1_000)?).ok()?;
+        if start_ms.saturating_sub(now_ms) > MAX_AHEAD_MS {
+            return None;
+        }
+
+        let mut songs = Vec::with_capacity(count);
+        let mut cursor = 7;
+        for _ in 0..count {
+            let bits = u64::from_be_bytes(bytes.get(cursor..cursor + 8)?.try_into().ok()?);
+            let seconds = u16::from_be_bytes(bytes.get(cursor + 8..cursor + 10)?.try_into().ok()?);
+            if seconds == 0 {
+                return None;
+            }
+            songs.push(PlannedSong {
+                id: youtube_id(bits),
+                seconds: u32::from(seconds),
+            });
+            cursor += 10;
+        }
+        Some(Self { start_ms, songs })
+    }
+}
+
+fn youtube_id_bits(id: &str) -> Option<u64> {
+    if id.len() != 11 {
+        return None;
+    }
+    let bytes = base64_url_decode(id)?;
+    let bits = u64::from_be_bytes(bytes.try_into().ok()?);
+    (youtube_id(bits) == id).then_some(bits)
+}
+
+fn youtube_id(bits: u64) -> String {
+    base64_url_encode(&bits.to_be_bytes())
+}
+
+fn base64_url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        encoded.push(char::from(ALPHABET[((value >> 18) & 63) as usize]));
+        encoded.push(char::from(ALPHABET[((value >> 12) & 63) as usize]));
+        if chunk.len() > 1 {
+            encoded.push(char::from(ALPHABET[((value >> 6) & 63) as usize]));
+        }
+        if chunk.len() > 2 {
+            encoded.push(char::from(ALPHABET[(value & 63) as usize]));
+        }
+    }
+    encoded
+}
+
+fn base64_url_decode(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.len() % 4 == 1 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() * 3 / 4);
+    let mut buffer = 0_u32;
+    let mut bits = 0_u8;
+    for byte in encoded.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+        }
+    }
+    if bits > 0 && buffer & ((1 << bits) - 1) != 0 {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut checksum = !0_u32;
+    for byte in bytes {
+        checksum ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = 0_u32.wrapping_sub(checksum & 1);
+            checksum = (checksum >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !checksum
 }
 
 #[cfg(test)]
@@ -156,5 +308,64 @@ mod tests {
         };
         assert_eq!(plan.where_at(9), PartyWhere::Waiting { in_ms: 1 });
         assert_eq!(plan.where_at(10), PartyWhere::Over);
+    }
+
+    #[test]
+    fn party_link_encoding_matches_the_kotlin_wire_format() {
+        let plan = PartyPlan {
+            start_ms: 1_800_000_000_000,
+            songs: vec![
+                PlannedSong {
+                    id: "AAAAAAAAAAA".to_owned(),
+                    seconds: 1,
+                },
+                PlannedSong {
+                    id: "__________8".to_owned(),
+                    seconds: u16::MAX.into(),
+                },
+            ],
+        };
+        let packed = plan.pack().unwrap();
+        assert_eq!(packed, "AQBrSdIAAgAAAAAAAAAAAAH_____________OHlhfQ");
+        assert_eq!(
+            PartyPlan::read_packed(&packed, 1_800_000_000_000),
+            Some(plan)
+        );
+    }
+
+    #[test]
+    fn party_link_rejects_invalid_lengths_checksums_and_times() {
+        let plan = PartyPlan {
+            start_ms: 1_800_000_000_000,
+            songs: vec![
+                PlannedSong {
+                    id: "AAAAAAAAAAA".to_owned(),
+                    seconds: 30,
+                },
+                PlannedSong {
+                    id: "__________8".to_owned(),
+                    seconds: 60,
+                },
+            ],
+        };
+        let packed = plan.pack().unwrap();
+        assert!(PartyPlan::read_packed("", plan.start_ms).is_none());
+        assert!(PartyPlan::read_packed(&packed[..packed.len() - 1], plan.start_ms).is_none());
+        let mut corrupted = base64_url_decode(&packed).unwrap();
+        corrupted[7] ^= 1;
+        assert!(PartyPlan::read_packed(&base64_url_encode(&corrupted), plan.start_ms).is_none());
+        assert!(PartyPlan::read_packed(&packed, 0).is_none());
+
+        let invalid_id = PartyPlan {
+            songs: vec![
+                PlannedSong {
+                    id: "short".to_owned(),
+                    seconds: 30,
+                },
+                plan.songs[1].clone(),
+            ],
+            ..plan
+        };
+        assert!(invalid_id.pack().is_none());
     }
 }

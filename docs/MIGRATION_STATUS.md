@@ -30,6 +30,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Hybrid logical clock | Complete |
 | Sync change identity, winner selection and version-vector join | Complete |
 | Party-plan clock progression | Complete |
+| Party-link binary encoding and validation | Complete |
 | Network-derived time correction | Complete |
 | Android target build automation | Workflow added; local NDK not available |
 | Windows target build automation | Workflow added; local x64 Windows GNU executable built |
@@ -45,7 +46,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (30 core tests, 4 CLI tests, 1 storage test).
+- Local verification: Rust formatting, Clippy and workspace tests pass (32 core tests, 4 CLI tests, 1 storage test).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -80,9 +81,9 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 **Party-plan clock progression:** implemented in `rust/crates/prism-core/src/party.rs`.
 
-- Ported `PartyPlan` duration/end calculations and the waiting, current-song, and over states from Kotlin.
-- Added boundary tests at the start/end of each song and for empty plans.
-- Link parsing, integrity checks, song selection, timezone scheduling and party transport remain Kotlin.
+- Ported `PartyPlan` duration/end calculations, waiting/current/over states, and the party-link binary packing and validation format from Kotlin.
+- Added boundary tests, a fixed Kotlin-wire-format compatibility vector, and malformed/checksum/time rejection cases.
+- Link extraction from messages, song selection, timezone scheduling and party transport remain Kotlin.
 
 ## Sixth port
 

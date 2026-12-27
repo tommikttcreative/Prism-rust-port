@@ -22,7 +22,7 @@ Status values: **Not started**, **In progress**, **Parity pending**, **Parity ve
 | Smart | Recognition/vocal separation | Kotlin retained | ONNX Runtime integration remains platform-specific initially |
 | Smart | Animated covers/Canvas | Kotlin retained | UI/platform implementation remains |
 | Connectivity | Chromecast/Cast | Kotlin retained | Android/desktop platform integration |
-| Connectivity | Listen Together/party links | In progress | Party-plan timing and network-derived clock correction are ported; HTTP date extraction, link encoding/validation, song selection, timezone scheduling and party transport remain Kotlin |
+| Connectivity | Listen Together/party links | In progress | Party-plan timing, wire-format packing/validation and network-derived clock correction are ported; HTTP date extraction, message link extraction, song selection, timezone scheduling and party transport remain Kotlin |
 | Connectivity | Playlist sync merge rules | Parity pending | Ordered membership, value, order and rebase logic ported and tested; Kotlin/Rust output comparison and sync protocol remain |
 | Connectivity | Device sync/discovery/handoff | In progress | Hybrid logical clock, change identity, last-stamp winner and version-vector join ported; exchange protocol, persistence and platform discovery remain Kotlin |
 | Connectivity | Web remote | Kotlin retained | HTTP/WebSocket platform implementation remains |
