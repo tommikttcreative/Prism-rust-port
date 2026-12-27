@@ -1,4 +1,5 @@
 use prism_core::{
+    party::{PartyLink, PartyPlan, PartyWhere, PlannedSong},
     sync::{
         Change, Edit, HybridClock, Member, OrderedListError, OrderedListStore, OrderedLists, Stamp,
     },
@@ -109,7 +110,7 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
         "" => Ok(Command::Output(String::new())),
         "quit" => Ok(Command::Quit),
         "help" => Ok(Command::Output(
-            "Commands: refused, heard, status, clock [tick|receive WALL COUNTER DEVICE], playlist LIST, add LIST MEMBER JSON, remove LIST MEMBER, reorder LIST MEMBER..., help, quit".to_owned(),
+            "Commands: refused, heard, status, clock [tick|receive WALL COUNTER DEVICE], playlist LIST, add LIST MEMBER JSON, remove LIST MEMBER, reorder LIST MEMBER..., party pack START_MS ID SECONDS ID SECONDS..., party inspect LINK_TEXT NOW_MS, help, quit".to_owned(),
         )),
         "refused" if args.is_empty() => {
             let stopped = engine.playback.refused();
@@ -161,6 +162,51 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
                 "last={}",
                 engine.store.clock.last()
             )))
+        }
+        "party" if args.starts_with("pack ") => {
+            let (start_ms, songs) = parse_party_pack(&args["pack ".len()..])?;
+            let plan = PartyPlan { start_ms, songs };
+            PartyLink::of(&plan).map_or_else(
+                || Err("party plan is invalid or cannot be encoded".to_owned()),
+                |link| Ok(Command::Output(link)),
+            )
+        }
+        "party" if args.starts_with("inspect ") => {
+            let (text, now_ms) = parse_party_inspect(&args["inspect ".len()..])?;
+            let Some(found) = PartyLink::find_in(Some(text), now_ms) else {
+                return Err("no party link found".to_owned());
+            };
+            let Some(plan) = found.plan else {
+                return Err("party link is invalid, expired, or unreadable".to_owned());
+            };
+            let position = match plan.where_at(now_ms) {
+                PartyWhere::Waiting { in_ms } => json!({ "state": "waiting", "in_ms": in_ms }),
+                PartyWhere::On {
+                    index,
+                    position_ms,
+                    left_ms,
+                } => json!({
+                    "state": "on",
+                    "index": index,
+                    "song_id": plan.songs[index].id,
+                    "position_ms": position_ms,
+                    "left_ms": left_ms
+                }),
+                PartyWhere::Over => json!({ "state": "over" }),
+            };
+            Ok(Command::Output(
+                json!({
+                    "start_ms": plan.start_ms,
+                    "length_ms": plan.length_ms(),
+                    "end_ms": plan.end_ms(),
+                    "songs": plan.songs.iter().map(|song| json!({
+                        "id": song.id,
+                        "seconds": song.seconds
+                    })).collect::<Vec<_>>(),
+                    "position": position
+                })
+                .to_string(),
+            ))
         }
         "playlist" => {
             let list_id = required_single_arg(args, "playlist LIST")?;
@@ -300,6 +346,43 @@ fn parse_reorder(args: &str) -> Result<(&str, Vec<&str>), String> {
     Ok((list_id, members))
 }
 
+fn parse_party_pack(args: &str) -> Result<(i64, Vec<PlannedSong>), String> {
+    let fields = args.split_whitespace().collect::<Vec<_>>();
+    if fields.len() < 5 || fields.len() % 2 == 0 {
+        return Err("usage: party pack START_MS ID SECONDS ID SECONDS...".to_owned());
+    }
+    let start_ms = fields[0]
+        .parse::<i64>()
+        .map_err(|error| format!("invalid party start time: {error}"))?;
+    let songs = fields[1..]
+        .chunks_exact(2)
+        .map(|pair| {
+            let seconds = pair[1]
+                .parse::<u32>()
+                .map_err(|error| format!("invalid song duration: {error}"))?;
+            Ok(PlannedSong {
+                id: pair[0].to_owned(),
+                seconds,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((start_ms, songs))
+}
+
+fn parse_party_inspect(args: &str) -> Result<(&str, i64), String> {
+    let (text, now_ms) = args
+        .rsplit_once(char::is_whitespace)
+        .ok_or_else(|| "usage: party inspect LINK_TEXT NOW_MS".to_owned())?;
+    let now_ms = now_ms
+        .trim()
+        .parse::<i64>()
+        .map_err(|error| format!("invalid current time: {error}"))?;
+    if text.trim().is_empty() {
+        return Err("usage: party inspect LINK_TEXT NOW_MS".to_owned());
+    }
+    Ok((text.trim(), now_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +449,31 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
 
         assert_eq!(output.matches(&format!("last={near}.0@cli")).count(), 4);
+    }
+
+    #[test]
+    fn console_packs_and_inspects_a_party_link() {
+        let mut engine = Engine::default();
+        let start_ms = 1_800_000_000_000_i64;
+        let packed = execute(
+            &mut engine,
+            "party pack 1800000000000 AAAAAAAAAAA 30 __________8 60",
+        )
+        .unwrap();
+        let Command::Output(link) = packed else {
+            panic!("party pack should return a link");
+        };
+        assert!(link.starts_with("https://music.youtube.com/watch?v=AAAAAAAAAAA#prism-party="));
+
+        let inspect = format!("party inspect ({link}) {}", start_ms + 31_000);
+        let inspected = execute(&mut engine, &inspect).unwrap();
+        let Command::Output(json) = inspected else {
+            panic!("party inspect should return party details");
+        };
+        let result: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(result["position"]["state"], "on");
+        assert_eq!(result["position"]["index"], 1);
+        assert_eq!(result["position"]["song_id"], "__________8");
+        assert_eq!(result["position"]["position_ms"], 1_000);
     }
 }

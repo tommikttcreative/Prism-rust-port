@@ -48,7 +48,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (2 bindings tests, 35 core tests, 4 CLI tests, 4 storage tests).
+- Local verification: Rust formatting, Clippy and workspace tests pass (2 bindings tests, 35 core tests, 5 CLI tests, 4 storage tests).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -84,6 +84,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 **Party-plan clock progression:** implemented in `rust/crates/prism-core/src/party.rs`.
 
 - Ported `PartyPlan` duration/end calculations, waiting/current/over states, party-link creation/extraction, and the binary packing and validation format from Kotlin.
+- The Windows console can create a share link with `party pack` and inspect its clock-relative state with `party inspect`.
 - Added boundary tests, a fixed Kotlin-wire-format compatibility vector, malformed/checksum/time rejection cases, and allowed-host/message extraction cases.
 - Song selection, timezone scheduling and party transport remain Kotlin.
 
