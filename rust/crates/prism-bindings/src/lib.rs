@@ -28,6 +28,65 @@ pub struct PartyPosition {
     pub in_ms: Option<i64>,
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct HybridStamp {
+    pub wall: i64,
+    pub counter: i32,
+    pub device: String,
+}
+
+#[derive(uniffi::Object)]
+pub struct HybridClock {
+    inner: prism_core::sync::HybridClock,
+}
+
+#[uniffi::export]
+impl HybridClock {
+    #[uniffi::constructor]
+    pub fn new(device: String) -> Arc<Self> {
+        Arc::new(Self {
+            inner: prism_core::sync::HybridClock::new(device),
+        })
+    }
+
+    pub fn last(&self) -> HybridStamp {
+        ffi_stamp(self.inner.last())
+    }
+
+    pub fn tick(&self) -> HybridStamp {
+        ffi_stamp(self.inner.tick())
+    }
+
+    pub fn tick_after(&self, after: Option<HybridStamp>) -> HybridStamp {
+        let after = after.as_ref().map(core_stamp);
+        ffi_stamp(self.inner.tick_after(after.as_ref()))
+    }
+
+    pub fn receive(&self, remote: HybridStamp) {
+        self.inner.receive(&core_stamp(&remote));
+    }
+
+    pub fn restore(&self, saved: HybridStamp) {
+        self.inner.restore(&core_stamp(&saved));
+    }
+}
+
+fn core_stamp(stamp: &HybridStamp) -> prism_core::sync::Stamp {
+    prism_core::sync::Stamp {
+        wall: stamp.wall,
+        counter: stamp.counter,
+        device: stamp.device.clone(),
+    }
+}
+
+fn ffi_stamp(stamp: prism_core::sync::Stamp) -> HybridStamp {
+    HybridStamp {
+        wall: stamp.wall,
+        counter: stamp.counter,
+        device: stamp.device,
+    }
+}
+
 fn core_plan(start_ms: i64, songs: Vec<PartySong>) -> prism_core::party::PartyPlan {
     prism_core::party::PartyPlan {
         start_ms,
@@ -180,6 +239,35 @@ mod tests {
         )
         .unwrap();
         assert!(found.plan.is_none());
+    }
+
+    #[test]
+    fn hybrid_clock_is_available_through_ffi_and_keeps_its_local_device_id() {
+        let clock = HybridClock::new("phone".to_owned());
+        let first = clock.tick();
+        let next = clock.tick_after(Some(first.clone()));
+        assert!(
+            next.wall > first.wall
+                || (next.wall == first.wall
+                    && (next.counter > first.counter
+                        || (next.counter == first.counter && next.device > first.device)))
+        );
+        assert_eq!(next.device, "phone");
+
+        clock.receive(HybridStamp {
+            wall: next.wall + 1_000,
+            counter: 0,
+            device: "desktop".to_owned(),
+        });
+        assert_eq!(clock.last().wall, next.wall + 1_000);
+        assert_eq!(clock.last().device, "phone");
+
+        clock.receive(HybridStamp {
+            wall: next.wall + 60 * 60 * 1_000,
+            counter: 0,
+            device: "fast-clock".to_owned(),
+        });
+        assert_eq!(clock.last().wall, next.wall + 1_000);
     }
 }
 
