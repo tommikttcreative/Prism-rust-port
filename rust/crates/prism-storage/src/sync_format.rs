@@ -1,0 +1,199 @@
+use prism_core::sync::{Change, Head, ItemKey, Stamp};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SYNC_SNAPSHOT_FORMAT: i32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPeer {
+    pub seen: BTreeMap<String, i64>,
+    pub at: i64,
+    #[serde(default)]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub retired: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasedChange {
+    pub key: ItemKey,
+    #[serde(default)]
+    pub base: Option<Change>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldItem {
+    pub key: ItemKey,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RebasedItem {
+    pub key: ItemKey,
+    #[serde(default)]
+    pub list: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSnapshot {
+    pub format: i32,
+    pub device: String,
+    pub clock: Stamp,
+    pub seen: BTreeMap<String, i64>,
+    pub items: Vec<Change>,
+    #[serde(default)]
+    pub pending: Vec<BasedChange>,
+    #[serde(default)]
+    pub held: Vec<HeldItem>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, SyncPeer>,
+    #[serde(default)]
+    pub heard: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub heads: BTreeMap<String, Head>,
+    #[serde(default)]
+    pub reid_at: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub reids: Vec<i64>,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub reid_due: bool,
+    #[serde(default)]
+    pub rebased: Vec<RebasedItem>,
+}
+
+impl SyncSnapshot {
+    pub fn encode_json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+
+    pub fn uses_newer_format(&self) -> bool {
+        self.format > SYNC_SNAPSHOT_FORMAT
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncFrame {
+    #[serde(default)]
+    pub changes: Vec<Change>,
+    #[serde(default)]
+    pub seen: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub clock: Option<Stamp>,
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub bases: Vec<BasedChange>,
+    #[serde(default)]
+    pub delivered: Vec<ItemKey>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub peer_seen: Option<BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub dropped: Vec<ItemKey>,
+    #[serde(default)]
+    pub epoch: i64,
+    #[serde(default)]
+    pub peer_device: Option<String>,
+    #[serde(default)]
+    pub forget: Vec<String>,
+    #[serde(default)]
+    pub reid_due: Option<bool>,
+    #[serde(default)]
+    pub rebased: Vec<RebasedItem>,
+}
+
+impl SyncFrame {
+    pub fn encode_json(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORMAT_2_SAMPLE: &str = r#"{
+        "format":2,
+        "device":"phone",
+        "clock":{"wall":1700000000000,"counter":2,"device":"phone"},
+        "seen":{"phone":4},
+        "items":[{"seq":4,"kind":"playlist","id":"favorites","stamp":{"wall":1700000000000,"counter":2,"device":"phone"},"value":null}],
+        "pending":[],
+        "held":[],
+        "peers":{},
+        "heard":{},
+        "heads":{},
+        "reidAt":{},
+        "reids":[],
+        "epoch":0,
+        "reidDue":false,
+        "rebased":[],
+        "futureField":"ignored"
+    }"#;
+
+    #[test]
+    fn decodes_format_2_snapshot_and_emits_default_fields() {
+        let snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        assert_eq!(snapshot.format, SYNC_SNAPSHOT_FORMAT);
+        assert!(!snapshot.uses_newer_format());
+        assert_eq!(snapshot.items[0].id, "favorites");
+
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&snapshot.encode_json().unwrap()).unwrap();
+        assert_eq!(encoded["reidAt"], serde_json::json!({}));
+        assert_eq!(encoded["reidDue"], false);
+        assert_eq!(encoded["rebased"], serde_json::json!([]));
+        assert_eq!(encoded["items"][0]["value"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn newer_snapshot_format_is_detected_without_rejecting_decode() {
+        let mut snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        snapshot.format = SYNC_SNAPSHOT_FORMAT + 1;
+        assert!(snapshot.uses_newer_format());
+    }
+
+    #[test]
+    fn frame_uses_kotlin_camel_case_fields_and_keeps_null_defaults() {
+        let frame = SyncFrame {
+            changes: Vec::new(),
+            seen: BTreeMap::new(),
+            clock: None,
+            at: 0,
+            bases: Vec::new(),
+            delivered: Vec::new(),
+            peer: None,
+            peer_seen: None,
+            dropped: Vec::new(),
+            epoch: 0,
+            peer_device: None,
+            forget: Vec::new(),
+            reid_due: None,
+            rebased: Vec::new(),
+        };
+
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&frame.encode_json().unwrap()).unwrap();
+        assert_eq!(encoded["peerSeen"], serde_json::Value::Null);
+        assert_eq!(encoded["peerDevice"], serde_json::Value::Null);
+        assert_eq!(encoded["reidDue"], serde_json::Value::Null);
+        assert!(SyncFrame::decode_json(&frame.encode_json().unwrap()).is_ok());
+    }
+}

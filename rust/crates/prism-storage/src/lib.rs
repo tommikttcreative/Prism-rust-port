@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+pub mod sync_format;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("SQLite error: {0}")]

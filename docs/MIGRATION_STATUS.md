@@ -35,7 +35,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Party-plan clock progression | Complete |
 | Party-link binary encoding and validation | Complete |
 | Network-derived time correction | Complete |
-| Kotlin-compatible sync snapshots, logs and frames | Complete |
+| Sync file I/O, CRC-framed logs and Kotlin snapshot/frame JSON schema | Partial |
 | Android target build automation | Workflow added; local NDK not available |
 | Windows target build automation | Workflow added; local x64 Windows GNU executable built |
 
@@ -50,7 +50,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (4 bindings tests, 35 core tests, 5 CLI tests, 4 storage tests).
+- Local verification: Rust formatting, Clippy and workspace tests pass (4 bindings tests, 35 core tests, 5 CLI tests, 7 storage tests).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -99,12 +99,13 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 ## Seventh port
 
-**Sync persistence primitives:** implemented in `rust/crates/prism-storage/src/lib.rs`.
+**Sync persistence foundations:** implemented in `rust/crates/prism-storage/src/lib.rs` and `sync_format.rs`.
 
 - Added memory and file-backed storage using Kotlin's `sync.snapshot`, `sync.snapshot.tmp`, `sync.log`, and `.flag` conventions.
 - Snapshot replacement writes and syncs a temporary file before an atomic replacement; log appends are synced before returning.
 - Ported the big-endian length/CRC-32 frame format and torn-tail recovery, with round-trip, corruption, truncation, and file persistence tests.
-- The Kotlin sync-store snapshot serialization, log event model, replay/compaction logic and peer transport remain Kotlin; the Rust storage layer is not yet wired into the app.
+- Added typed Rust models for Kotlin format-2 snapshot and frame JSON, including camelCase field names, null/default encoding, forward-compatible unknown-field handling, and detection of newer snapshot formats.
+- Snapshot/frame schema and storage primitives are tested in Rust, but replay/compaction, Kotlin/Rust fixture comparison, peer transport and application wiring remain incomplete; the Kotlin sync engine remains authoritative.
 
 ## Eighth port
 
