@@ -26,6 +26,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Party-link UniFFI API | Complete; Kotlin application integration pending |
 | Hybrid logical clock UniFFI API | Complete; Kotlin application integration pending |
 | Sync change winner/version-vector UniFFI API | Complete; Kotlin application integration pending |
+| Sync hello fingerprint and change-head digest UniFFI API | Complete; Kotlin application integration pending |
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
@@ -130,6 +131,13 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 - Added FFI tests for stamp tie-breaking, tombstone winners, and per-device maximum vector counts.
 - Kotlin's sync exchange/store remains authoritative until the generated bindings are integrated and end-to-end sync parity is verified.
+
+## Eleventh port
+
+**Sync protocol fingerprints:** Rust now computes Kotlin-compatible `SyncHello` fingerprints and per-change `Head` digests, including the UTF-16 key ordering Kotlin uses for sorted maps. `SyncBatch` defaults and camelCase serialization are modeled, and the fingerprint/head operations are exposed through UniFFI.
+
+- Added fixed digest vectors, a supplementary-Unicode ordering case, and FFI tests.
+- Exchange validation, page selection and application integration remain Kotlin.
 
 ## Remaining Kotlin dependencies
 

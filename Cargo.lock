@@ -727,6 +727,7 @@ dependencies = [
 name = "prism-core"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "serde",
  "serde_json",
 ]

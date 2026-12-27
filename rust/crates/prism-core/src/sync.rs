@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -221,6 +222,82 @@ pub struct Head {
     pub stamp: Stamp,
     #[serde(default)]
     pub digest: String,
+}
+
+impl Head {
+    pub fn of(change: &Change) -> Self {
+        let value = change.value.as_deref().unwrap_or("\u{1}");
+        let content = format!("{}\0{}\0{value}", change.kind, change.id);
+        let digest = ring::digest::digest(&ring::digest::SHA256, content.as_bytes());
+        Self {
+            seq: change.seq,
+            stamp: change.stamp.clone(),
+            digest: hex_prefix(digest.as_ref(), 8),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncHello {
+    pub device: String,
+    pub seen: BTreeMap<String, i64>,
+    #[serde(default = "default_sync_protocol")]
+    pub protocol: i32,
+    #[serde(default)]
+    pub retired: BTreeMap<String, String>,
+}
+
+impl SyncHello {
+    pub const PROTOCOL: i32 = 2;
+
+    pub fn fingerprint(&self) -> String {
+        let mut text = format!("{}|{}", self.protocol, self.device);
+        for (device, sequence) in java_sorted_entries(&self.seen) {
+            write!(text, "|{device}={sequence}").expect("writing to a string");
+        }
+        if !self.retired.is_empty() {
+            for (device, digest) in java_sorted_entries(&self.retired) {
+                write!(text, "|r:{device}={digest}").expect("writing to a string");
+            }
+        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        hex_prefix(digest.as_ref(), 12)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncBatch {
+    pub device: String,
+    pub changes: Vec<Change>,
+    pub seen: BTreeMap<String, i64>,
+    #[serde(default = "default_sync_protocol")]
+    pub protocol: i32,
+    #[serde(default)]
+    pub answers: Option<String>,
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub your_head: Option<Head>,
+}
+
+fn default_sync_protocol() -> i32 {
+    SyncHello::PROTOCOL
+}
+
+fn java_sorted_entries<V>(map: &BTreeMap<String, V>) -> Vec<(&String, &V)> {
+    let mut entries = map.iter().collect::<Vec<_>>();
+    entries.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+    entries
+}
+
+fn hex_prefix(bytes: &[u8], count: usize) -> String {
+    let mut hex = String::with_capacity(count * 2);
+    for byte in bytes.iter().take(count) {
+        write!(hex, "{byte:02x}").expect("writing to a string");
+    }
+    hex
 }
 
 impl std::fmt::Display for ItemKey {
@@ -1030,6 +1107,62 @@ mod tests {
         );
         let invalid = VersionVector::from([("new-device".to_owned(), -1)]);
         assert_eq!(join_version_vectors(&left, &invalid), left);
+    }
+
+    #[test]
+    fn sync_hello_fingerprint_matches_kotlin_wire_format_and_string_order() {
+        let hello = SyncHello {
+            device: "phone".to_owned(),
+            seen: BTreeMap::from([("a".to_owned(), 2), ("z".to_owned(), 3)]),
+            protocol: SyncHello::PROTOCOL,
+            retired: BTreeMap::from([("old".to_owned(), "abcd".to_owned())]),
+        };
+        assert_eq!(hello.fingerprint(), "c9bf4d6979463ef87ce6f676");
+
+        let unicode = SyncHello {
+            device: "phone".to_owned(),
+            seen: BTreeMap::from([("\u{e000}".to_owned(), 2), ("\u{10000}".to_owned(), 1)]),
+            protocol: SyncHello::PROTOCOL,
+            retired: BTreeMap::new(),
+        };
+        assert_eq!(unicode.fingerprint(), "423e4f28d097959d1cdff1c1");
+    }
+
+    #[test]
+    fn sync_head_digest_matches_kotlin_value_and_tombstone_inputs() {
+        let mut change = Change {
+            seq: 1,
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+            stamp: Stamp {
+                wall: 1,
+                counter: 0,
+                device: "phone".to_owned(),
+            },
+            value: Some("[]".to_owned()),
+        };
+        assert_eq!(Head::of(&change).digest, "81a2e49e1829350f");
+        change.value = None;
+        assert_eq!(Head::of(&change).digest, "e5d21cf971d30091");
+    }
+
+    #[test]
+    fn sync_batch_preserves_kotlin_default_and_camel_case_fields() {
+        let batch: SyncBatch =
+            serde_json::from_str(r#"{"device":"phone","changes":[],"seen":{}}"#).unwrap();
+        assert_eq!(batch.protocol, SyncHello::PROTOCOL);
+        assert_eq!(
+            serde_json::to_value(batch).unwrap(),
+            serde_json::json!({
+                "device":"phone",
+                "changes":[],
+                "seen":{},
+                "protocol":2,
+                "answers":null,
+                "more":false,
+                "yourHead":null
+            })
+        );
     }
 
     #[test]

@@ -45,6 +45,13 @@ pub struct SyncChange {
     pub value: Option<String>,
 }
 
+#[derive(uniffi::Record)]
+pub struct SyncHead {
+    pub seq: i64,
+    pub stamp: HybridStamp,
+    pub digest: String,
+}
+
 #[derive(uniffi::Object)]
 pub struct HybridClock {
     inner: prism_core::sync::HybridClock,
@@ -124,6 +131,32 @@ pub fn join_version_vectors(
     prism_core::sync::join_version_vectors(&left, &right)
         .into_iter()
         .collect()
+}
+
+#[uniffi::export]
+pub fn sync_hello_fingerprint(
+    device: String,
+    seen: HashMap<String, i64>,
+    protocol: i32,
+    retired: HashMap<String, String>,
+) -> String {
+    prism_core::sync::SyncHello {
+        device,
+        seen: seen.into_iter().collect(),
+        protocol,
+        retired: retired.into_iter().collect(),
+    }
+    .fingerprint()
+}
+
+#[uniffi::export]
+pub fn sync_head(change: SyncChange) -> SyncHead {
+    let head = prism_core::sync::Head::of(&core_change(change));
+    SyncHead {
+        seq: head.seq,
+        stamp: ffi_stamp(head.stamp),
+        digest: head.digest,
+    }
 }
 
 fn core_plan(start_ms: i64, songs: Vec<PartySong>) -> prism_core::party::PartyPlan {
@@ -345,6 +378,32 @@ mod tests {
                 ("tablet".to_owned(), 7)
             ])
         );
+    }
+
+    #[test]
+    fn sync_hello_fingerprint_and_head_are_available_through_ffi() {
+        let fingerprint = sync_hello_fingerprint(
+            "phone".to_owned(),
+            HashMap::from([("a".to_owned(), 2), ("z".to_owned(), 3)]),
+            2,
+            HashMap::from([("old".to_owned(), "abcd".to_owned())]),
+        );
+        assert_eq!(fingerprint, "c9bf4d6979463ef87ce6f676");
+
+        let head = sync_head(SyncChange {
+            seq: 1,
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+            stamp: HybridStamp {
+                wall: 1,
+                counter: 0,
+                device: "phone".to_owned(),
+            },
+            value: Some("[]".to_owned()),
+        });
+        assert_eq!(head.seq, 1);
+        assert_eq!(head.stamp.device, "phone");
+        assert_eq!(head.digest, "81a2e49e1829350f");
     }
 }
 
