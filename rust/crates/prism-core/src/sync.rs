@@ -1,11 +1,183 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp {
     pub wall: i64,
     pub counter: i32,
     pub device: String,
+}
+
+impl Stamp {
+    /// The smallest stamp for `device` greater than this one.
+    pub fn next(&self, device: impl Into<String>) -> Self {
+        if self.counter >= HybridClock::MAX_COUNTER {
+            Self {
+                wall: self.wall.saturating_add(1),
+                counter: 0,
+                device: device.into(),
+            }
+        } else {
+            Self {
+                wall: self.wall,
+                counter: self.counter + 1,
+                device: device.into(),
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Stamp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.{}@{}", self.wall, self.counter, self.device)
+    }
+}
+
+/// A hybrid logical clock with bounded remote skew, matching Prism's Kotlin
+/// sync clock. Its mutex makes each operation atomic across threads.
+pub struct HybridClock {
+    device: String,
+    now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    last: Mutex<Stamp>,
+    max_drift_ms: i64,
+    floor_ms: i64,
+}
+
+impl HybridClock {
+    pub const MAX_DRIFT_MS: i64 = 5 * 60_000;
+    pub const FLOOR_MS: i64 = 1_796_083_200_000;
+    pub const MAX_COUNTER: i32 = i32::MAX / 2;
+
+    pub fn new(device: impl Into<String>) -> Self {
+        Self::with_clock(
+            device,
+            || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_millis() as i64)
+            },
+            None,
+            Self::MAX_DRIFT_MS,
+            Self::FLOOR_MS,
+        )
+    }
+
+    pub fn with_clock(
+        device: impl Into<String>,
+        now: impl Fn() -> i64 + Send + Sync + 'static,
+        last: Option<Stamp>,
+        max_drift_ms: i64,
+        floor_ms: i64,
+    ) -> Self {
+        let device = device.into();
+        let last = last.map_or_else(
+            || Stamp {
+                wall: 0,
+                counter: 0,
+                device: device.clone(),
+            },
+            |stamp| Stamp {
+                device: device.clone(),
+                ..stamp
+            },
+        );
+        Self {
+            device,
+            now: Arc::new(now),
+            last: Mutex::new(last),
+            max_drift_ms,
+            floor_ms,
+        }
+    }
+
+    pub fn last(&self) -> Stamp {
+        self.lock_last().clone()
+    }
+
+    pub fn physical(&self) -> i64 {
+        (self.now)().max(self.floor_ms)
+    }
+
+    pub fn tick(&self) -> Stamp {
+        let mut last = self.lock_last();
+        self.tick_locked(&mut last)
+    }
+
+    pub fn tick_after(&self, after: Option<&Stamp>) -> Stamp {
+        let mut last = self.lock_last();
+        let stamp = self.tick_locked(&mut last);
+        let Some(after) = after else {
+            return stamp;
+        };
+        if stamp > *after {
+            return stamp;
+        }
+
+        let bumped = after.next(self.device.clone());
+        if bumped.wall <= self.physical().saturating_add(self.max_drift_ms) {
+            *last = bumped.clone();
+        }
+        bumped
+    }
+
+    pub fn receive(&self, remote: &Stamp) {
+        let mut last = self.lock_last();
+        if remote.wall > self.physical().saturating_add(self.max_drift_ms)
+            || remote.counter > Self::MAX_COUNTER
+        {
+            return;
+        }
+        let received = Stamp {
+            device: self.device.clone(),
+            ..remote.clone()
+        };
+        if received > *last {
+            *last = received;
+        }
+    }
+
+    pub fn restore(&self, saved: &Stamp) {
+        let mut last = self.lock_last();
+        let restored = Stamp {
+            device: self.device.clone(),
+            ..saved.clone()
+        };
+        if restored > *last {
+            *last = restored;
+        }
+    }
+
+    fn tick_locked(&self, last: &mut Stamp) -> Stamp {
+        let physical = self.physical();
+        *last = if physical > last.wall {
+            Stamp {
+                wall: physical,
+                counter: 0,
+                device: self.device.clone(),
+            }
+        } else if last.counter >= Self::MAX_COUNTER {
+            Stamp {
+                wall: last.wall.saturating_add(1),
+                counter: 0,
+                device: self.device.clone(),
+            }
+        } else {
+            Stamp {
+                wall: last.wall,
+                counter: last.counter + 1,
+                device: self.device.clone(),
+            }
+        };
+        last.clone()
+    }
+
+    fn lock_last(&self) -> MutexGuard<'_, Stamp> {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +215,8 @@ impl Member {
 /// The part of the sync store needed by ordered playlist membership.
 ///
 /// Implementations own transactionality and conflict stamping. `write` must
-/// apply all edits or return an error without changing the store.
+/// apply all edits or return an error without changing the store, and return
+/// one resulting change for each edit in input order.
 pub trait OrderedListStore {
     type Error;
 
@@ -70,6 +243,12 @@ pub trait OrderedListStore {
         }])?;
         Ok(changes.remove(0))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OrderedListError<E> {
+    InvalidListId,
+    Store(E),
 }
 
 pub struct OrderedLists;
@@ -114,7 +293,7 @@ impl OrderedLists {
         entry_kind: &str,
         list_id: &str,
         wanted: &[Member],
-    ) -> Result<Vec<Change>, S::Error> {
+    ) -> Result<Vec<Change>, OrderedListError<S::Error>> {
         Self::set_with(store, entry_kind, list_id, wanted, canonical_same)
     }
 
@@ -124,30 +303,36 @@ impl OrderedLists {
         list_id: &str,
         wanted: &[Member],
         same: F,
-    ) -> Result<Vec<Change>, S::Error>
+    ) -> Result<Vec<Change>, OrderedListError<S::Error>>
     where
         S: OrderedListStore,
         F: Fn(&str, &str) -> bool,
     {
+        if list_id.contains('/') {
+            return Err(OrderedListError::InvalidListId);
+        }
         let wanted = distinct_members(wanted);
         let entries = store
-            .scan(entry_kind, &format!("{list_id}/"))?
+            .scan(entry_kind, &format!("{list_id}/"))
+            .map_err(OrderedListError::Store)?
             .into_iter()
             .map(|change| (Self::member_of(&change.id).to_owned(), change))
             .collect::<HashMap<_, _>>();
         let values = store
-            .scan(&Self::value_kind(entry_kind), &format!("{list_id}/"))?
+            .scan(&Self::value_kind(entry_kind), &format!("{list_id}/"))
+            .map_err(OrderedListError::Store)?
             .into_iter()
             .map(|change| (Self::member_of(&change.id).to_owned(), change))
             .collect::<HashMap<_, _>>();
-        let order = store.get(&Self::order_kind(entry_kind), list_id)?;
+        let order = store
+            .get(&Self::order_kind(entry_kind), list_id)
+            .map_err(OrderedListError::Store)?;
         let mut edits = Vec::new();
         let mut ids = HashSet::new();
 
         for member in &wanted {
             ids.insert(member.id.as_str());
-            let entry_id = Self::entry_id(list_id, &member.id)
-                .expect("list id was already used for existing entries");
+            let entry_id = format!("{list_id}/{}", member.id);
             if entries
                 .get(&member.id)
                 .is_none_or(|entry| entry.value.is_none())
@@ -177,8 +362,7 @@ impl OrderedLists {
                 && !ids.contains(id.as_str())
                 && values.get(id).is_some_and(|value| value.value.is_some())
             {
-                let entry_id = Self::entry_id(list_id, id)
-                    .expect("list id was already used for existing entries");
+                let entry_id = format!("{list_id}/{id}");
                 edits.push(Edit {
                     kind: entry_kind.to_owned(),
                     id: entry_id.clone(),
@@ -194,8 +378,9 @@ impl OrderedLists {
             }
         }
 
-        let mut out = store.write(edits)?;
-        let now = Self::members(store, entry_kind, list_id)?
+        let mut out = store.write(edits).map_err(OrderedListError::Store)?;
+        let now = Self::members(store, entry_kind, list_id)
+            .map_err(OrderedListError::Store)?
             .into_iter()
             .map(|member| member.id)
             .collect::<Vec<_>>();
@@ -204,7 +389,10 @@ impl OrderedLists {
             .map(|member| member.id.clone())
             .collect::<Vec<_>>();
         if now != target {
-            out.push(Self::put_order(store, entry_kind, list_id, &target)?);
+            out.push(
+                Self::put_order(store, entry_kind, list_id, &target)
+                    .map_err(OrderedListError::Store)?,
+            );
         }
         Ok(out)
     }
@@ -215,7 +403,7 @@ impl OrderedLists {
         list_id: &str,
         base: &[Member],
         app: &[Member],
-    ) -> Result<Vec<Change>, S::Error> {
+    ) -> Result<Vec<Change>, OrderedListError<S::Error>> {
         Self::rebase_with(store, entry_kind, list_id, base, app, canonical_same)
     }
 
@@ -226,11 +414,14 @@ impl OrderedLists {
         base: &[Member],
         app: &[Member],
         same: F,
-    ) -> Result<Vec<Change>, S::Error>
+    ) -> Result<Vec<Change>, OrderedListError<S::Error>>
     where
         S: OrderedListStore,
         F: Fn(&str, &str) -> bool,
     {
+        if list_id.contains('/') {
+            return Err(OrderedListError::InvalidListId);
+        }
         let before = base
             .iter()
             .map(|member| (member.id.as_str(), member))
@@ -240,15 +431,20 @@ impl OrderedLists {
             .iter()
             .map(|member| member.id.as_str())
             .collect::<HashSet<_>>();
-        let order = store.get(&Self::order_kind(entry_kind), list_id)?;
+        let order = store
+            .get(&Self::order_kind(entry_kind), list_id)
+            .map_err(OrderedListError::Store)?;
         let mut edits = Vec::new();
 
         for member in &now {
-            let entry_id = Self::entry_id(list_id, &member.id)
-                .expect("list id was already used for existing entries");
+            let entry_id = format!("{list_id}/{}", member.id);
             match before.get(member.id.as_str()) {
                 None => {
-                    if store.value(entry_kind, &entry_id)?.is_none() {
+                    if store
+                        .value(entry_kind, &entry_id)
+                        .map_err(OrderedListError::Store)?
+                        .is_none()
+                    {
                         edits.push(Edit {
                             kind: entry_kind.to_owned(),
                             id: entry_id.clone(),
@@ -257,7 +453,9 @@ impl OrderedLists {
                         });
                     }
                     let value_kind = Self::value_kind(entry_kind);
-                    let value = store.value(&value_kind, &entry_id)?;
+                    let value = store
+                        .value(&value_kind, &entry_id)
+                        .map_err(OrderedListError::Store)?;
                     if value.is_none_or(|value| !same(&value, &member.value)) {
                         edits.push(Edit {
                             kind: value_kind,
@@ -281,9 +479,12 @@ impl OrderedLists {
 
         for member in base {
             if !now_ids.contains(member.id.as_str()) {
-                let entry_id = Self::entry_id(list_id, &member.id)
-                    .expect("list id was already used for existing entries");
-                if store.value(entry_kind, &entry_id)?.is_some() {
+                let entry_id = format!("{list_id}/{}", member.id);
+                if store
+                    .value(entry_kind, &entry_id)
+                    .map_err(OrderedListError::Store)?
+                    .is_some()
+                {
                     edits.push(Edit {
                         kind: entry_kind.to_owned(),
                         id: entry_id.clone(),
@@ -292,7 +493,11 @@ impl OrderedLists {
                     });
                 }
                 let value_kind = Self::value_kind(entry_kind);
-                if store.value(&value_kind, &entry_id)?.is_some() {
+                if store
+                    .value(&value_kind, &entry_id)
+                    .map_err(OrderedListError::Store)?
+                    .is_some()
+                {
                     edits.push(Edit {
                         kind: value_kind,
                         id: entry_id,
@@ -303,7 +508,7 @@ impl OrderedLists {
             }
         }
 
-        let mut out = store.write(edits)?;
+        let mut out = store.write(edits).map_err(OrderedListError::Store)?;
         let common = before
             .keys()
             .filter(|id| now_ids.contains(**id))
@@ -324,7 +529,10 @@ impl OrderedLists {
                 .iter()
                 .map(|member| member.id.clone())
                 .collect::<Vec<_>>();
-            out.push(Self::put_order(store, entry_kind, list_id, &order)?);
+            out.push(
+                Self::put_order(store, entry_kind, list_id, &order)
+                    .map_err(OrderedListError::Store)?,
+            );
         }
         Ok(out)
     }
@@ -512,6 +720,7 @@ fn canonical_number(number: &str) -> String {
 mod tests {
     use super::*;
     use std::convert::Infallible;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     #[derive(Clone, Default)]
     struct MemoryStore {
@@ -749,5 +958,197 @@ mod tests {
             OrderedLists::member_of("list/member/variant"),
             "member/variant"
         );
+    }
+
+    #[test]
+    fn set_and_rebase_reject_invalid_list_ids_without_panicking() {
+        let mut store = MemoryStore::default();
+        assert_eq!(
+            OrderedLists::set(&mut store, "songs", "bad/list", &[Member::new("a", "A")]),
+            Err(OrderedListError::InvalidListId)
+        );
+        assert_eq!(
+            OrderedLists::rebase(&mut store, "songs", "bad/list", &[], &[]),
+            Err(OrderedListError::InvalidListId)
+        );
+    }
+
+    #[test]
+    fn hybrid_clock_never_runs_backwards_when_wall_time_does() {
+        let now = Arc::new(AtomicI64::new(10_000));
+        let clock_now = Arc::clone(&now);
+        let clock = HybridClock::with_clock(
+            "device",
+            move || clock_now.load(Ordering::Relaxed),
+            None,
+            HybridClock::MAX_DRIFT_MS,
+            0,
+        );
+
+        let first = clock.tick();
+        now.store(5_000, Ordering::Relaxed);
+        let second = clock.tick();
+        let third = clock.tick();
+        assert!(second > first && third > second);
+        assert_eq!(third.wall, 10_000);
+    }
+
+    #[test]
+    fn hybrid_clock_orders_stamps_by_wall_counter_and_device() {
+        let mut stamps = [
+            Stamp {
+                wall: 2,
+                counter: 0,
+                device: "a".to_owned(),
+            },
+            Stamp {
+                wall: 1,
+                counter: 5,
+                device: "z".to_owned(),
+            },
+            Stamp {
+                wall: 1,
+                counter: 5,
+                device: "b".to_owned(),
+            },
+            Stamp {
+                wall: 1,
+                counter: 0,
+                device: "z".to_owned(),
+            },
+        ];
+        stamps.sort();
+        assert_eq!(
+            stamps.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["1.0@z", "1.5@b", "1.5@z", "2.0@a"]
+        );
+    }
+
+    #[test]
+    fn hybrid_clock_accepts_small_skew_but_does_not_spread_far_ahead_clock() {
+        let clock = HybridClock::with_clock("phone", || 1_000, None, 300_000, 0);
+        let near = Stamp {
+            wall: 121_000,
+            counter: 0,
+            device: "pc".to_owned(),
+        };
+        clock.receive(&near);
+        assert_eq!(clock.last().wall, 121_000);
+        assert_eq!(clock.tick().wall, 121_000);
+
+        let before_far = clock.last();
+        let far = Stamp {
+            wall: 1_000 + 3 * 60 * 60 * 1_000,
+            counter: 0,
+            device: "fast-pc".to_owned(),
+        };
+        clock.receive(&far);
+        assert_eq!(clock.last(), before_far);
+    }
+
+    #[test]
+    fn edit_after_a_far_ahead_change_still_wins_without_moving_the_clock() {
+        let clock = HybridClock::with_clock("phone", || 1_000, None, 300_000, 0);
+        let far = Stamp {
+            wall: 1_000 + 3 * 60 * 60 * 1_000,
+            counter: 0,
+            device: "pc".to_owned(),
+        };
+        let after = clock.tick_after(Some(&far));
+        assert_eq!(after, far.next("phone"));
+        assert_eq!(clock.last().wall, 1_000);
+        assert_eq!(
+            clock.tick(),
+            Stamp {
+                wall: 1_000,
+                counter: 1,
+                device: "phone".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn hybrid_clock_rolls_over_counters_and_ticks_after_maximum_counter() {
+        let now = 10_000;
+        let clock = HybridClock::with_clock(
+            "device",
+            move || now,
+            Some(Stamp {
+                wall: now,
+                counter: HybridClock::MAX_COUNTER,
+                device: "old-device".to_owned(),
+            }),
+            HybridClock::MAX_DRIFT_MS,
+            0,
+        );
+        assert_eq!(
+            clock.tick(),
+            Stamp {
+                wall: now + 1,
+                counter: 0,
+                device: "device".to_owned(),
+            }
+        );
+
+        let clock = HybridClock::with_clock("device", move || now, None, 300_000, 0);
+        let after = Stamp {
+            wall: now + 5,
+            counter: HybridClock::MAX_COUNTER,
+            device: "other".to_owned(),
+        };
+        assert_eq!(
+            clock.tick_after(Some(&after)),
+            Stamp {
+                wall: now + 6,
+                counter: 0,
+                device: "device".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn restore_keeps_the_clock_monotonic_and_floor_holds_up_dead_clock() {
+        let clock = HybridClock::with_clock("device", || 100, None, 300_000, 0);
+        clock.restore(&Stamp {
+            wall: 1_000,
+            counter: 4,
+            device: "saved".to_owned(),
+        });
+        assert_eq!(
+            clock.tick(),
+            Stamp {
+                wall: 1_000,
+                counter: 5,
+                device: "device".to_owned(),
+            }
+        );
+
+        let dead = HybridClock::with_clock(
+            "dead",
+            || 0,
+            None,
+            HybridClock::MAX_DRIFT_MS,
+            HybridClock::FLOOR_MS,
+        );
+        assert_eq!(dead.tick().wall, HybridClock::FLOOR_MS);
+    }
+
+    #[test]
+    fn hybrid_clock_serializes_concurrent_ticks() {
+        let clock = Arc::new(HybridClock::with_clock("device", || 1_000, None, 0, 0));
+        let threads = (0..8)
+            .map(|_| {
+                let clock = Arc::clone(&clock);
+                std::thread::spawn(move || (0..100).map(|_| clock.tick()).collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>();
+        let mut stamps = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        stamps.sort();
+        stamps.dedup();
+        assert_eq!(stamps.len(), 800);
+        assert_eq!(clock.last().counter, 799);
     }
 }

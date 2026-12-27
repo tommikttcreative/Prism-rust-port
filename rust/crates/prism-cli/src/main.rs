@@ -1,5 +1,7 @@
 use prism_core::{
-    sync::{Change, Edit, Member, OrderedListStore, OrderedLists, Stamp},
+    sync::{
+        Change, Edit, HybridClock, Member, OrderedListError, OrderedListStore, OrderedLists, Stamp,
+    },
     RefusalRun,
 };
 use serde_json::{json, Value};
@@ -35,11 +37,20 @@ struct Engine {
     store: MemoryStore,
 }
 
-#[derive(Default)]
 struct MemoryStore {
     rows: BTreeMap<(String, String), Change>,
-    wall: i64,
     sequence: i64,
+    clock: HybridClock,
+}
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            sequence: 0,
+            clock: HybridClock::new("cli"),
+        }
+    }
 }
 
 impl OrderedListStore for MemoryStore {
@@ -62,24 +73,18 @@ impl OrderedListStore for MemoryStore {
         let mut changes = Vec::with_capacity(edits.len());
         for edit in edits {
             self.sequence += 1;
-            let prior = self
+            let after = self
                 .rows
                 .get(&(edit.kind.clone(), edit.id.clone()))
-                .map(|change| change.stamp.wall)
+                .map(|change| change.stamp.clone())
                 .into_iter()
-                .chain(edit.after.map(|stamp| stamp.wall))
-                .max()
-                .unwrap_or(0);
-            self.wall = self.wall.max(prior).saturating_add(1);
+                .chain(edit.after)
+                .max();
             let change = Change {
                 seq: self.sequence,
                 kind: edit.kind,
                 id: edit.id,
-                stamp: Stamp {
-                    wall: self.wall,
-                    counter: 0,
-                    device: "cli".to_owned(),
-                },
+                stamp: self.clock.tick_after(after.as_ref()),
                 value: edit.value,
             };
             self.rows
@@ -104,7 +109,7 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
         "" => Ok(Command::Output(String::new())),
         "quit" => Ok(Command::Quit),
         "help" => Ok(Command::Output(
-            "Commands: refused, heard, status, playlist LIST, add LIST MEMBER JSON, remove LIST MEMBER, reorder LIST MEMBER..., help, quit".to_owned(),
+            "Commands: refused, heard, status, clock [tick|receive WALL COUNTER DEVICE], playlist LIST, add LIST MEMBER JSON, remove LIST MEMBER, reorder LIST MEMBER..., help, quit".to_owned(),
         )),
         "refused" if args.is_empty() => {
             let stopped = engine.playback.refused();
@@ -127,8 +132,39 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
             engine.playback.in_a_row(),
             engine.playback.holds_autoplay()
         ))),
+        "clock" if args.is_empty() => Ok(Command::Output(format!(
+            "last={}",
+            engine.store.clock.last()
+        ))),
+        "clock" if args == "tick" => Ok(Command::Output(format!(
+            "stamp={}",
+            engine.store.clock.tick()
+        ))),
+        "clock" if args.starts_with("receive ") => {
+            let fields = args["receive ".len()..].split_whitespace().collect::<Vec<_>>();
+            if fields.len() != 3 {
+                return Err("usage: clock receive WALL COUNTER DEVICE".to_owned());
+            }
+            let wall = fields[0]
+                .parse::<i64>()
+                .map_err(|error| format!("invalid wall time: {error}"))?;
+            let counter = fields[1]
+                .parse::<i32>()
+                .map_err(|error| format!("invalid counter: {error}"))?;
+            let remote = Stamp {
+                wall,
+                counter,
+                device: fields[2].to_owned(),
+            };
+            engine.store.clock.receive(&remote);
+            Ok(Command::Output(format!(
+                "last={}",
+                engine.store.clock.last()
+            )))
+        }
         "playlist" => {
             let list_id = required_single_arg(args, "playlist LIST")?;
+            validate_list_id(list_id)?;
             let members = OrderedLists::members(&engine.store, "playlist-song", list_id)
                 .map_err(infallible_error)?;
             let json_members = members
@@ -145,6 +181,7 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
         }
         "add" => {
             let (list_id, member_id, value) = parse_add(args)?;
+            validate_list_id(list_id)?;
             let value = serde_json::from_str::<Value>(value)
                 .map_err(|error| format!("value must be valid JSON: {error}"))?
                 .to_string();
@@ -156,11 +193,12 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
                 members.push(Member::new(member_id, value));
             }
             OrderedLists::set(&mut engine.store, "playlist-song", list_id, &members)
-                .map_err(infallible_error)?;
+                .map_err(ordered_list_error)?;
             Ok(Command::Output(format!("saved {} songs", members.len())))
         }
         "remove" => {
             let (list_id, member_id) = parse_two_args(args, "remove LIST MEMBER")?;
+            validate_list_id(list_id)?;
             let mut members = OrderedLists::members(&engine.store, "playlist-song", list_id)
                 .map_err(infallible_error)?;
             let before = members.len();
@@ -169,11 +207,12 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
                 return Err(format!("song {member_id} is not in playlist {list_id}"));
             }
             OrderedLists::set(&mut engine.store, "playlist-song", list_id, &members)
-                .map_err(infallible_error)?;
+                .map_err(ordered_list_error)?;
             Ok(Command::Output(format!("saved {} songs", members.len())))
         }
         "reorder" => {
             let (list_id, member_ids) = parse_reorder(args)?;
+            validate_list_id(list_id)?;
             let current = OrderedLists::members(&engine.store, "playlist-song", list_id)
                 .map_err(infallible_error)?;
             if member_ids.len() != current.len() {
@@ -192,7 +231,7 @@ fn execute(engine: &mut Engine, line: &str) -> Result<Command, String> {
                 return Err("reorder needs every playlist member exactly once".to_owned());
             }
             OrderedLists::set(&mut engine.store, "playlist-song", list_id, &ordered)
-                .map_err(infallible_error)?;
+                .map_err(ordered_list_error)?;
             Ok(Command::Output(format!("saved {} songs", ordered.len())))
         }
         _ => Err(format!("unknown command or invalid arguments: {line}; type help")),
@@ -203,12 +242,25 @@ fn infallible_error(error: Infallible) -> String {
     match error {}
 }
 
+fn ordered_list_error(error: OrderedListError<Infallible>) -> String {
+    match error {
+        OrderedListError::InvalidListId => "list id cannot contain '/'".to_owned(),
+        OrderedListError::Store(error) => match error {},
+    }
+}
+
 fn required_single_arg<'a>(args: &'a str, usage: &str) -> Result<&'a str, String> {
     if args.is_empty() || args.chars().any(char::is_whitespace) {
         Err(format!("usage: {usage}"))
     } else {
         Ok(args)
     }
+}
+
+fn validate_list_id(list_id: &str) -> Result<(), String> {
+    OrderedLists::entry_id(list_id, "")
+        .map(|_| ())
+        .map_err(str::to_owned)
 }
 
 fn parse_add(args: &str) -> Result<(&str, &str, &str), String> {
@@ -296,5 +348,23 @@ mod tests {
         run(commands.as_bytes(), &mut output).unwrap();
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("error: reorder needs every playlist member exactly once"));
+    }
+
+    #[test]
+    fn console_exercises_hybrid_clock_and_remote_skew_limit() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let near = now + 1_000;
+        let far = now + 3 * 60 * 60 * 1_000;
+        let commands = format!(
+            "clock receive {near} 0 remote\nclock\nclock receive {far} 0 fast\nclock\nquit\n"
+        );
+        let mut output = Vec::new();
+        run(commands.as_bytes(), &mut output).unwrap();
+        let output = String::from_utf8(output).unwrap();
+
+        assert_eq!(output.matches(&format!("last={near}.0@cli")).count(), 4);
     }
 }

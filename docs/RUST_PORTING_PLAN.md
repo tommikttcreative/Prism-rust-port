@@ -45,8 +45,9 @@ The Android module has 13 Room database versions; the desktop module carries the
 - Added `prism-core`, `prism-cli`, `prism-net`, `prism-storage`, and `prism-bindings`.
 - Ported `RefusalRun` with Kotlin-equivalent tests and a parity fixture.
 - Ported ordered playlist membership, value updates, ordering, rebase behavior and JSON canonical comparison from `core/sync/OrderedLists.kt`.
+- Ported Prism's hybrid logical clock, including skew bounds, restart restoration, counter rollover and thread-safe ticks.
 - Established UniFFI exports, Reqwest HTTP foundation, and bundled SQLite storage.
-- Built `prism-engine.exe` for Windows x64. The developer console exercises refusal handling and in-memory playlist add/list/remove/reorder behavior; it is not a complete music player.
+- Built `prism-engine.exe` for Windows x64. The developer console exercises refusal handling, clock events and in-memory playlist add/list/remove/reorder behavior; it is not a complete music player.
 
 Build the Windows executable from the repository root:
 

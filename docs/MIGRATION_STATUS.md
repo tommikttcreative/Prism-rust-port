@@ -27,6 +27,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
 | Ordered playlist sync rules | Complete |
+| Hybrid logical clock | Complete |
 | Android target build automation | Workflow added; local NDK not available |
 | Windows target build automation | Workflow added; local x64 Windows GNU executable built |
 
@@ -41,7 +42,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (12 core tests, 3 CLI tests, 1 storage test).
+- Local verification: Rust formatting, Clippy and workspace tests pass (20 core tests, 4 CLI tests, 1 storage test).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -54,6 +55,15 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - The `prism-engine` console now exercises playlist add/list/remove/reorder against the Rust implementation.
 - Kotlin/Rust side-by-side output comparison remains pending because the Kotlin Gradle build cannot resolve its Android Gradle plugin in this environment.
 - This does not port the surrounding sync exchange protocol, storage format or device networking.
+
+## Third port
+
+**Hybrid logical clock:** implemented alongside the ordered-list engine in `rust/crates/prism-core/src/sync.rs`.
+
+- Preserves wall/counter/device ordering, monotonic ticks, bounded skew acceptance, `tick_after`, persisted-clock restore, date floor, and counter rollover.
+- Uses a mutex so compound clock updates remain atomic across threads; Rust tests exercise concurrent ticks.
+- The console exposes `clock`, `clock tick` and `clock receive WALL COUNTER DEVICE`.
+- Kotlin/Rust output comparison remains pending because the Kotlin Gradle build cannot resolve its Android Gradle plugin in this environment.
 
 ## Remaining Kotlin dependencies
 
