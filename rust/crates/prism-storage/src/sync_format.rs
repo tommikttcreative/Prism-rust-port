@@ -20,9 +20,18 @@ pub struct SyncBatchPlan {
     pub raise: BTreeMap<String, i64>,
     pub retired_progress: BTreeMap<String, i64>,
     pub retired_ids: BTreeSet<String>,
+    pub peer_update: Option<SyncPeerUpdate>,
+    pub forget: Vec<String>,
     pub skipped: usize,
     pub proof: bool,
     pub evidence: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPeerUpdate {
+    pub key: String,
+    pub seen: BTreeMap<String, i64>,
+    pub device: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +39,7 @@ pub struct SyncBatchPlanLimits {
     pub max_future_ms: i64,
     pub max_retired: usize,
     pub max_devices: usize,
+    pub max_peers: usize,
     pub max_unknown_bytes: u64,
     pub max_store_bytes: u64,
     pub known_kinds: Option<BTreeSet<String>>,
@@ -383,6 +393,7 @@ impl SyncRecoveredState {
     pub fn plan_batch(
         &self,
         batch: &SyncBatch,
+        peer_key: &str,
         now_ms: i64,
         limits: &SyncBatchPlanLimits,
     ) -> Result<SyncBatchPlan, SyncBatchPlanError> {
@@ -596,6 +607,35 @@ impl SyncRecoveredState {
         }
         winners.retain(|change| !dropped.contains(&change.key()));
 
+        let peer_update = if !batch.more && batch.device != self.device {
+            let peer_seen = partition.vector.clone();
+            let current = self.peers.get(peer_key);
+            (current.is_none_or(|peer| {
+                peer.seen != peer_seen || peer.device.as_deref() != Some(batch.device.as_str())
+            }))
+            .then(|| SyncPeerUpdate {
+                key: peer_key.to_owned(),
+                seen: peer_seen,
+                device: batch.device.clone(),
+            })
+        } else {
+            None
+        };
+        let forget = if peer_update.is_some()
+            && !self.peers.contains_key(peer_key)
+            && self.peers.len() >= limits.max_peers
+        {
+            self.peers
+                .iter()
+                .min_by(|(left_key, left), (right_key, right)| {
+                    left.at.cmp(&right.at).then(left_key.cmp(right_key))
+                })
+                .map(|(key, _)| vec![key.clone()])
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let bases = winners
             .iter()
             .filter(|change| {
@@ -614,6 +654,8 @@ impl SyncRecoveredState {
             raise,
             retired_progress,
             retired_ids,
+            peer_update,
+            forget,
             skipped: partition.skipped,
             proof,
             evidence,
@@ -745,7 +787,12 @@ impl SyncRecoveredState {
         max_drift_ms: i64,
         floor_ms: i64,
     ) -> Result<Vec<Change>, SyncBatchApplyError> {
-        if plan.winners.is_empty() && plan.raise.is_empty() {
+        if plan.winners.is_empty()
+            && plan.raise.is_empty()
+            && plan.dropped.is_empty()
+            && plan.peer_update.is_none()
+            && plan.forget.is_empty()
+        {
             return Ok(Vec::new());
         }
         let clock = HybridClock::with_clock(
@@ -765,12 +812,15 @@ impl SyncRecoveredState {
             at,
             bases: plan.bases.clone(),
             delivered: Vec::new(),
-            peer: None,
-            peer_seen: None,
+            peer: plan.peer_update.as_ref().map(|update| update.key.clone()),
+            peer_seen: plan.peer_update.as_ref().map(|update| update.seen.clone()),
             dropped: plan.dropped.clone(),
             epoch: self.epoch,
-            peer_device: None,
-            forget: Vec::new(),
+            peer_device: plan
+                .peer_update
+                .as_ref()
+                .map(|update| update.device.clone()),
+            forget: plan.forget.clone(),
             reid_due: None,
             rebased: Vec::new(),
         };
@@ -809,15 +859,20 @@ impl SyncRecoveredState {
         for peer in frame.forget {
             self.peers.remove(&peer);
             self.reid_at.remove(&peer);
+            self.clash_votes.remove(&peer);
         }
         if let (Some(peer), Some(seen)) = (frame.peer, frame.peer_seen) {
+            let retired = self
+                .peers
+                .get(&peer)
+                .map_or_else(BTreeMap::new, |existing| existing.retired.clone());
             self.peers.insert(
                 peer,
                 SyncPeer {
                     seen,
                     at: frame.at,
                     device: frame.peer_device,
-                    retired: BTreeMap::new(),
+                    retired,
                 },
             );
         }
@@ -1413,6 +1468,26 @@ mod tests {
             value: Some("unknown".to_owned()),
         };
         state.items.insert(legacy.key(), legacy.clone());
+        state.peers.insert(
+            "old-peer".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::new(),
+                at: 1,
+                device: Some("old-device".to_owned()),
+                retired: BTreeMap::from([("retired".to_owned(), "digest".to_owned())]),
+            },
+        );
+        state.peers.insert(
+            "newer-peer".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::new(),
+                at: 2,
+                device: Some("newer-device".to_owned()),
+                retired: BTreeMap::new(),
+            },
+        );
+        state.reid_at.insert("old-peer".to_owned(), 1);
+        state.clash_votes.insert("old-peer".to_owned(), 1);
 
         let incoming = |seq, kind: &str, id: &str, wall, value: Option<&str>| Change {
             seq,
@@ -1447,11 +1522,12 @@ mod tests {
             max_future_ms: 10,
             max_retired: 0,
             max_devices: 2,
+            max_peers: 2,
             max_unknown_bytes: 0,
             max_store_bytes: 100_000,
             known_kinds: Some(BTreeSet::from(["playlist".to_owned()])),
         };
-        let plan = state.plan_batch(&batch, 100, &limits).unwrap();
+        let plan = state.plan_batch(&batch, "new-peer", 100, &limits).unwrap();
         assert_eq!(plan.winners.len(), 3);
         assert_eq!(plan.winners[0].value.as_deref(), Some("winner"));
         assert_eq!(plan.winners[1].id, "z-key");
@@ -1459,6 +1535,8 @@ mod tests {
         assert_eq!(plan.winners[2].id, "a-key");
         assert_eq!(plan.skipped, 2);
         assert_eq!(plan.dropped, [legacy.key()]);
+        assert_eq!(plan.forget, ["old-peer"]);
+        assert_eq!(plan.peer_update.as_ref().unwrap().device, "peer");
         assert_eq!(
             plan.raise,
             BTreeMap::from([("peer".to_owned(), 8), ("phone".to_owned(), 2)])
@@ -1468,6 +1546,7 @@ mod tests {
         assert!(matches!(
             state.plan_batch(
                 &batch,
+                "new-peer",
                 100,
                 &SyncBatchPlanLimits {
                     max_devices: 1,
@@ -1479,6 +1558,7 @@ mod tests {
         assert!(matches!(
             state.plan_batch(
                 &batch,
+                "new-peer",
                 100,
                 &SyncBatchPlanLimits {
                     max_store_bytes: 1,
@@ -1523,6 +1603,11 @@ mod tests {
         assert_eq!(recovered.seen["phone"], 2);
         assert_eq!(recovered.pending.len(), 3);
         assert!(!recovered.items.contains_key(&legacy.key()));
+        assert!(!recovered.peers.contains_key("old-peer"));
+        assert!(recovered.peers.contains_key("new-peer"));
+        assert!(recovered.peers.contains_key("newer-peer"));
+        assert!(!state.reid_at.contains_key("old-peer"));
+        assert!(!state.clash_votes.contains_key("old-peer"));
     }
 
     #[test]
