@@ -52,6 +52,46 @@ pub struct SyncHead {
     pub digest: String,
 }
 
+#[derive(uniffi::Record)]
+pub struct SyncBatchInput {
+    pub device: String,
+    pub changes: Vec<SyncChange>,
+    pub seen: HashMap<String, i64>,
+    pub protocol: i32,
+    pub answers: Option<String>,
+    pub more: bool,
+    pub your_head: Option<SyncHead>,
+}
+
+#[derive(uniffi::Record)]
+pub struct SyncBatchLimits {
+    pub max_batch_changes: u32,
+    pub max_devices: u32,
+    pub max_retired: u32,
+    pub max_peer_key_utf16_units: u32,
+    pub max_page_bytes: u32,
+}
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum SyncBatchRefusal {
+    #[error("sync batch uses a newer protocol")]
+    NewerProtocol,
+    #[error("sync batch uses an older protocol")]
+    OlderProtocol,
+    #[error("sync batch does not answer a recent hello")]
+    NotAnswered,
+    #[error("sync batch contains too many changes")]
+    TooManyChanges,
+    #[error("sync batch contains too many devices")]
+    TooManyDevices,
+    #[error("sync batch has an invalid device id")]
+    BadDeviceId,
+    #[error("sync batch has an invalid peer key")]
+    BadPeerKey,
+    #[error("sync batch exceeds the incoming byte limit")]
+    PageTooLarge,
+}
+
 #[derive(uniffi::Object)]
 pub struct HybridClock {
     inner: prism_core::sync::HybridClock,
@@ -114,6 +154,26 @@ fn core_change(change: SyncChange) -> prism_core::sync::Change {
     }
 }
 
+fn core_head(head: SyncHead) -> prism_core::sync::Head {
+    prism_core::sync::Head {
+        seq: head.seq,
+        stamp: core_stamp(&head.stamp),
+        digest: head.digest,
+    }
+}
+
+fn core_batch(batch: SyncBatchInput) -> prism_core::sync::SyncBatch {
+    prism_core::sync::SyncBatch {
+        device: batch.device,
+        changes: batch.changes.into_iter().map(core_change).collect(),
+        seen: batch.seen.into_iter().collect(),
+        protocol: batch.protocol,
+        answers: batch.answers,
+        more: batch.more,
+        your_head: batch.your_head.map(core_head),
+    }
+}
+
 #[uniffi::export]
 pub fn sync_change_wins(incoming: SyncChange, current: Option<SyncChange>) -> bool {
     let incoming = core_change(incoming);
@@ -157,6 +217,63 @@ pub fn sync_head(change: SyncChange) -> SyncHead {
         stamp: ffi_stamp(head.stamp),
         digest: head.digest,
     }
+}
+
+#[uniffi::export]
+pub fn default_sync_batch_limits() -> SyncBatchLimits {
+    let limits = prism_core::sync::SyncBatchLimits::default();
+    SyncBatchLimits {
+        max_batch_changes: limits.max_batch_changes as u32,
+        max_devices: limits.max_devices as u32,
+        max_retired: limits.max_retired as u32,
+        max_peer_key_utf16_units: limits.max_peer_key_utf16_units as u32,
+        max_page_bytes: limits.max_page_bytes as u32,
+    }
+}
+
+#[uniffi::export]
+pub fn validate_sync_batch(
+    batch: SyncBatchInput,
+    peer_key: String,
+    recent_hellos: Vec<String>,
+    limits: SyncBatchLimits,
+) -> Result<(), SyncBatchRefusal> {
+    let limits = prism_core::sync::SyncBatchLimits {
+        max_batch_changes: limits.max_batch_changes as usize,
+        max_devices: limits.max_devices as usize,
+        max_retired: limits.max_retired as usize,
+        max_peer_key_utf16_units: limits.max_peer_key_utf16_units as usize,
+        max_page_bytes: u64::from(limits.max_page_bytes),
+    };
+    prism_core::sync::validate_sync_batch(
+        &core_batch(batch),
+        &peer_key,
+        &recent_hellos.into_iter().collect(),
+        limits,
+    )
+    .map_err(|error| match error {
+        prism_core::sync::SyncBatchValidationError::NewerProtocol(_) => {
+            SyncBatchRefusal::NewerProtocol
+        }
+        prism_core::sync::SyncBatchValidationError::OlderProtocol(_) => {
+            SyncBatchRefusal::OlderProtocol
+        }
+        prism_core::sync::SyncBatchValidationError::NotAnswered => SyncBatchRefusal::NotAnswered,
+        prism_core::sync::SyncBatchValidationError::TooManyChanges => {
+            SyncBatchRefusal::TooManyChanges
+        }
+        prism_core::sync::SyncBatchValidationError::TooManyDevices => {
+            SyncBatchRefusal::TooManyDevices
+        }
+        prism_core::sync::SyncBatchValidationError::BadDeviceId => SyncBatchRefusal::BadDeviceId,
+        prism_core::sync::SyncBatchValidationError::BadPeerKey => SyncBatchRefusal::BadPeerKey,
+        prism_core::sync::SyncBatchValidationError::PageTooLarge => SyncBatchRefusal::PageTooLarge,
+    })
+}
+
+#[uniffi::export]
+pub fn sync_change_well_formed(change: SyncChange, now_ms: i64, max_future_ms: i64) -> bool {
+    prism_core::sync::well_formed_sync_change(&core_change(change), now_ms, max_future_ms)
 }
 
 fn core_plan(start_ms: i64, songs: Vec<PartySong>) -> prism_core::party::PartyPlan {
@@ -404,6 +521,63 @@ mod tests {
         assert_eq!(head.seq, 1);
         assert_eq!(head.stamp.device, "phone");
         assert_eq!(head.digest, "81a2e49e1829350f");
+    }
+
+    #[test]
+    fn sync_batch_preflight_is_available_through_ffi() {
+        let batch = SyncBatchInput {
+            device: "phone".to_owned(),
+            changes: Vec::new(),
+            seen: HashMap::new(),
+            protocol: prism_core::sync::SyncHello::PROTOCOL,
+            answers: Some("hello".to_owned()),
+            more: false,
+            your_head: None,
+        };
+        let limits = default_sync_batch_limits();
+        assert!(validate_sync_batch(
+            batch,
+            "paired-device".to_owned(),
+            vec!["hello".to_owned()],
+            limits
+        )
+        .is_ok());
+
+        let refused = SyncBatchInput {
+            device: "phone".to_owned(),
+            changes: Vec::new(),
+            seen: HashMap::new(),
+            protocol: prism_core::sync::SyncHello::PROTOCOL,
+            answers: Some("not-a-recent-hello".to_owned()),
+            more: false,
+            your_head: None,
+        };
+        assert!(matches!(
+            validate_sync_batch(
+                refused,
+                "paired-device".to_owned(),
+                vec!["hello".to_owned()],
+                default_sync_batch_limits()
+            ),
+            Err(SyncBatchRefusal::NotAnswered)
+        ));
+    }
+
+    #[test]
+    fn sync_change_shape_check_is_available_through_ffi() {
+        let change = SyncChange {
+            seq: 1,
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+            stamp: HybridStamp {
+                wall: 110,
+                counter: 0,
+                device: "phone".to_owned(),
+            },
+            value: Some("[]".to_owned()),
+        };
+        assert!(sync_change_well_formed(change.clone(), 100, 10));
+        assert!(!sync_change_well_formed(change, 100, 9));
     }
 }
 

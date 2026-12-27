@@ -10,4 +10,5 @@ crate-type = ["cdylib", "rlib", "staticlib"]
 
 [dependencies]
 prism-core = { path = "../prism-core" }
+thiserror.workspace = true
 uniffi.workspace = true
