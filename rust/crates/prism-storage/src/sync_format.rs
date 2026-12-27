@@ -1,7 +1,8 @@
-use crate::Frames;
+use crate::{Frames, SyncStorage};
 use prism_core::sync::{Change, Head, ItemKey, Stamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 
 pub const SYNC_SNAPSHOT_FORMAT: i32 = 2;
 
@@ -80,6 +81,15 @@ impl SyncSnapshot {
 
     pub fn decode_supported_json(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
         let snapshot = Self::decode_json(bytes)?;
+        Self::ensure_supported(snapshot)
+    }
+
+    pub fn decode_supported_reader<R: Read>(reader: R) -> Result<Self, SnapshotDecodeError> {
+        let snapshot = serde_json::from_reader(reader)?;
+        Self::ensure_supported(snapshot)
+    }
+
+    fn ensure_supported(snapshot: Self) -> Result<Self, SnapshotDecodeError> {
         if snapshot.uses_newer_format() {
             return Err(SnapshotDecodeError::NewerFormat(snapshot.format));
         }
@@ -186,9 +196,37 @@ pub fn read_sync_log(bytes: &[u8]) -> Result<RecoveredSyncLog, SyncLogDecodeErro
     })
 }
 
+#[derive(Debug)]
+pub struct SyncRecoveryData {
+    pub snapshot: Option<SyncSnapshot>,
+    pub log: RecoveredSyncLog,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncRecoveryError {
+    #[error("sync storage can't be read: {0}")]
+    Storage(#[from] io::Error),
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotDecodeError),
+    #[error(transparent)]
+    Log(#[from] SyncLogDecodeError),
+}
+
+pub fn read_sync_recovery(
+    storage: &dyn SyncStorage,
+) -> Result<SyncRecoveryData, SyncRecoveryError> {
+    let snapshot = storage
+        .open_snapshot()?
+        .map(SyncSnapshot::decode_supported_reader)
+        .transpose()?;
+    let log = read_sync_log(&storage.read_log()?)?;
+    Ok(SyncRecoveryData { snapshot, log })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MemorySyncStorage;
 
     const FORMAT_2_SAMPLE: &str = r#"{
         "format":2,
@@ -298,6 +336,39 @@ mod tests {
         assert!(matches!(
             read_sync_log(&encoded),
             Err(SyncLogDecodeError::Frame { frame_index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn recovery_reads_snapshot_and_valid_log_prefix_from_storage() {
+        let storage = MemorySyncStorage::default();
+        storage.write_snapshot(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        let frame = Frames::encode(b"{}").unwrap();
+        storage.append_log(&frame).unwrap();
+        storage.append_log(&[0, 0, 0]).unwrap();
+
+        let recovery = read_sync_recovery(&storage).unwrap();
+        assert_eq!(recovery.snapshot.unwrap().format, SYNC_SNAPSHOT_FORMAT);
+        assert_eq!(recovery.log.frames.len(), 1);
+        assert_eq!(recovery.log.good_bytes, frame.len());
+        assert!(recovery.log.is_torn());
+    }
+
+    #[test]
+    fn recovery_rejects_a_newer_snapshot_before_parsing_the_log() {
+        let storage = MemorySyncStorage::default();
+        let mut snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        snapshot.format += 1;
+        storage
+            .write_snapshot(&snapshot.encode_json().unwrap())
+            .unwrap();
+        storage.append_log(&Frames::encode(b"{").unwrap()).unwrap();
+
+        assert!(matches!(
+            read_sync_recovery(&storage),
+            Err(SyncRecoveryError::Snapshot(
+                SnapshotDecodeError::NewerFormat(3)
+            ))
         ));
     }
 }
