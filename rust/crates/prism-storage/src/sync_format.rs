@@ -77,9 +77,25 @@ impl SyncSnapshot {
         serde_json::from_slice(bytes)
     }
 
+    pub fn decode_supported_json(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
+        let snapshot = Self::decode_json(bytes)?;
+        if snapshot.uses_newer_format() {
+            return Err(SnapshotDecodeError::NewerFormat(snapshot.format));
+        }
+        Ok(snapshot)
+    }
+
     pub fn uses_newer_format(&self) -> bool {
         self.format > SYNC_SNAPSHOT_FORMAT
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotDecodeError {
+    #[error("the sync snapshot can't be read: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("the sync snapshot is from a newer Prism (format {0})")]
+    NewerFormat(i32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +184,11 @@ mod tests {
         let mut snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
         snapshot.format = SYNC_SNAPSHOT_FORMAT + 1;
         assert!(snapshot.uses_newer_format());
+
+        assert!(matches!(
+            SyncSnapshot::decode_supported_json(&snapshot.encode_json().unwrap()),
+            Err(SnapshotDecodeError::NewerFormat(3))
+        ));
     }
 
     #[test]
