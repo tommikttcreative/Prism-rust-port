@@ -24,7 +24,7 @@ Status values: **Not started**, **In progress**, **Parity pending**, **Parity ve
 | Connectivity | Chromecast/Cast | Kotlin retained | Android/desktop platform integration |
 | Connectivity | Listen Together/party links | Not started | Pure clocks and protocol need parity tests |
 | Connectivity | Playlist sync merge rules | Parity pending | Ordered membership, value, order and rebase logic ported and tested; Kotlin/Rust output comparison and sync protocol remain |
-| Connectivity | Device sync/discovery/handoff | In progress | Hybrid logical clock and list merge rules ported; sync protocol, persistence and platform discovery remain Kotlin |
+| Connectivity | Device sync/discovery/handoff | In progress | Hybrid logical clock, change identity, last-stamp winner and version-vector join ported; exchange protocol, persistence and platform discovery remain Kotlin |
 | Connectivity | Web remote | Kotlin retained | HTTP/WebSocket platform implementation remains |
 | Platform | Android MediaSession/lock screen/Auto/TV | Kotlin retained | Compose and Android APIs remain |
 | Platform | Notifications/background playback | Kotlin retained | Android services remain |

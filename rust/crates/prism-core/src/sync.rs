@@ -189,6 +189,51 @@ pub struct Change {
     pub value: Option<String>,
 }
 
+impl Change {
+    pub fn origin(&self) -> &str {
+        &self.stamp.device
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.value.is_none()
+    }
+
+    pub fn key(&self) -> ItemKey {
+        ItemKey {
+            kind: self.kind.clone(),
+            id: self.id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemKey {
+    pub kind: String,
+    pub id: String,
+}
+
+impl std::fmt::Display for ItemKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}/{}", self.kind, self.id)
+    }
+}
+
+pub type VersionVector = BTreeMap<String, i64>;
+
+pub fn join_version_vectors(left: &VersionVector, right: &VersionVector) -> VersionVector {
+    let mut joined = left.clone();
+    for (device, sequence) in right {
+        if *sequence > joined.get(device).copied().unwrap_or(0) {
+            joined.insert(device.clone(), *sequence);
+        }
+    }
+    joined
+}
+
+pub fn change_wins(incoming: &Change, current: Option<&Change>) -> bool {
+    current.is_none_or(|current| incoming.stamp > current.stamp)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub kind: String,
@@ -958,6 +1003,62 @@ mod tests {
             OrderedLists::member_of("list/member/variant"),
             "member/variant"
         );
+    }
+
+    #[test]
+    fn version_vectors_join_each_device_at_the_highest_sequence() {
+        let left = VersionVector::from([("phone".to_owned(), 8), ("pc".to_owned(), 3)]);
+        let right = VersionVector::from([("phone".to_owned(), 4), ("tablet".to_owned(), 7)]);
+        assert_eq!(
+            join_version_vectors(&left, &right),
+            VersionVector::from([
+                ("phone".to_owned(), 8),
+                ("pc".to_owned(), 3),
+                ("tablet".to_owned(), 7)
+            ])
+        );
+        let invalid = VersionVector::from([("new-device".to_owned(), -1)]);
+        assert_eq!(join_version_vectors(&left, &invalid), left);
+    }
+
+    #[test]
+    fn change_identity_and_last_stamp_winner_match_sync_rules() {
+        let incoming = Change {
+            seq: 2,
+            kind: "playlist".to_owned(),
+            id: "p1".to_owned(),
+            stamp: Stamp {
+                wall: 100,
+                counter: 2,
+                device: "b".to_owned(),
+            },
+            value: None,
+        };
+        let current = Change {
+            seq: 5,
+            kind: "playlist".to_owned(),
+            id: "p1".to_owned(),
+            stamp: Stamp {
+                wall: 100,
+                counter: 2,
+                device: "a".to_owned(),
+            },
+            value: Some("Road trip".to_owned()),
+        };
+
+        assert_eq!(incoming.origin(), "b");
+        assert!(incoming.is_deleted());
+        assert_eq!(
+            incoming.key(),
+            ItemKey {
+                kind: "playlist".to_owned(),
+                id: "p1".to_owned(),
+            }
+        );
+        assert_eq!(incoming.key().to_string(), "playlist/p1");
+        assert!(change_wins(&incoming, Some(&current)));
+        assert!(!change_wins(&current, Some(&incoming)));
+        assert!(change_wins(&current, None));
     }
 
     #[test]
