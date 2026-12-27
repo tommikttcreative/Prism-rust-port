@@ -282,6 +282,135 @@ pub struct SyncBatch {
     pub your_head: Option<Head>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncBatchLimits {
+    pub max_batch_changes: usize,
+    pub max_devices: usize,
+    pub max_retired: usize,
+    pub max_peer_key_utf16_units: usize,
+    pub max_page_bytes: u64,
+}
+
+impl Default for SyncBatchLimits {
+    fn default() -> Self {
+        Self {
+            max_batch_changes: 20_000,
+            max_devices: 1_000,
+            max_retired: 32,
+            max_peer_key_utf16_units: 128,
+            max_page_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncBatchValidationError {
+    #[error("protocol {0}: newer than this build's")]
+    NewerProtocol(i32),
+    #[error("protocol {0}")]
+    OlderProtocol(i32),
+    #[error("not an answer to this device's hello")]
+    NotAnswered,
+    #[error("too many changes or devices")]
+    TooManyChanges,
+    #[error("too many changes or devices")]
+    TooManyDevices,
+    #[error("bad device id")]
+    BadDeviceId,
+    #[error("bad peer key")]
+    BadPeerKey,
+    #[error("page exceeds the incoming byte limit")]
+    PageTooLarge,
+}
+
+pub fn validate_sync_batch(
+    batch: &SyncBatch,
+    peer_key: &str,
+    recent_hellos: &HashSet<String>,
+    limits: SyncBatchLimits,
+) -> Result<(), SyncBatchValidationError> {
+    if batch.protocol > SyncHello::PROTOCOL {
+        return Err(SyncBatchValidationError::NewerProtocol(batch.protocol));
+    }
+    if batch.protocol < SyncHello::PROTOCOL {
+        return Err(SyncBatchValidationError::OlderProtocol(batch.protocol));
+    }
+    if batch
+        .answers
+        .as_ref()
+        .is_none_or(|answer| !recent_hellos.contains(answer))
+    {
+        return Err(SyncBatchValidationError::NotAnswered);
+    }
+    if batch.changes.len() > limits.max_batch_changes {
+        return Err(SyncBatchValidationError::TooManyChanges);
+    }
+    if batch.seen.len() > limits.max_devices.saturating_add(limits.max_retired) {
+        return Err(SyncBatchValidationError::TooManyDevices);
+    }
+    if batch.device.trim().is_empty() || utf16_length(&batch.device) > MAX_DEVICE_ID_UTF16_UNITS {
+        return Err(SyncBatchValidationError::BadDeviceId);
+    }
+    if peer_key.trim().is_empty() || utf16_length(peer_key) > limits.max_peer_key_utf16_units {
+        return Err(SyncBatchValidationError::BadPeerKey);
+    }
+    let page_bytes = batch.changes.iter().fold(0_u64, |total, change| {
+        total.saturating_add(sync_change_size(change))
+    });
+    if page_bytes > limits.max_page_bytes {
+        return Err(SyncBatchValidationError::PageTooLarge);
+    }
+    Ok(())
+}
+
+pub fn well_formed_sync_change(change: &Change, now_ms: i64, max_future_ms: i64) -> bool {
+    !change.kind.is_empty()
+        && utf16_length(&change.kind) <= MAX_INCOMING_KEY_UTF16_UNITS
+        && !change.id.is_empty()
+        && utf16_length(&change.id) <= MAX_INCOMING_KEY_UTF16_UNITS
+        && change.seq > 0
+        && change.stamp.wall >= 0
+        && change.stamp.wall <= now_ms.wrapping_add(max_future_ms)
+        && (0..=HybridClock::MAX_COUNTER).contains(&change.stamp.counter)
+        && !change.stamp.device.trim().is_empty()
+        && utf16_length(&change.stamp.device) <= MAX_DEVICE_ID_UTF16_UNITS
+        && change
+            .value
+            .as_deref()
+            .is_none_or(|value| json_string_size(value) <= MAX_INCOMING_VALUE_BYTES)
+}
+
+fn utf16_length(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn json_string_size(value: &str) -> usize {
+    value.chars().fold(0_usize, |size, character| {
+        let bytes = match character {
+            '"' | '\\' => 2,
+            '\0'..='\u{1f}' => 6,
+            '\u{20}'..='\u{7f}' => 1,
+            '\u{80}'..='\u{7ff}' => 2,
+            '\u{800}'..='\u{ffff}' => 3,
+            _ => 4,
+        };
+        size.saturating_add(bytes)
+    })
+}
+
+fn sync_change_size(change: &Change) -> u64 {
+    let value_size = change.value.as_deref().map(json_string_size).unwrap_or(4);
+    (json_string_size(&change.kind)
+        + json_string_size(&change.id)
+        + json_string_size(&change.stamp.device)
+        + value_size
+        + 80) as u64
+}
+
+const MAX_DEVICE_ID_UTF16_UNITS: usize = 64;
+const MAX_INCOMING_KEY_UTF16_UNITS: usize = 4_096;
+const MAX_INCOMING_VALUE_BYTES: usize = 8_000_000;
+
 fn default_sync_protocol() -> i32 {
     SyncHello::PROTOCOL
 }
@@ -1163,6 +1292,116 @@ mod tests {
                 "yourHead":null
             })
         );
+    }
+
+    #[test]
+    fn sync_batch_validation_matches_protocol_and_envelope_limits() {
+        let answer = "hello".to_owned();
+        let hellos = HashSet::from([answer.clone()]);
+        let limits = SyncBatchLimits {
+            max_batch_changes: 1,
+            max_devices: 1,
+            max_retired: 0,
+            max_peer_key_utf16_units: 4,
+            max_page_bytes: 92,
+        };
+        let valid = SyncBatch {
+            device: "phone".to_owned(),
+            changes: vec![Change {
+                seq: 1,
+                kind: "k".to_owned(),
+                id: "i".to_owned(),
+                stamp: Stamp {
+                    wall: 100,
+                    counter: 0,
+                    device: "peer".to_owned(),
+                },
+                value: Some("\n".to_owned()),
+            }],
+            seen: BTreeMap::new(),
+            protocol: SyncHello::PROTOCOL,
+            answers: Some(answer),
+            more: false,
+            your_head: None,
+        };
+        assert_eq!(sync_change_size(&valid.changes[0]), 92);
+        assert!(validate_sync_batch(&valid, "peer", &hellos, limits).is_ok());
+
+        let mut batch = valid.clone();
+        batch.protocol += 1;
+        assert_eq!(
+            validate_sync_batch(&batch, "peer", &hellos, limits),
+            Err(SyncBatchValidationError::NewerProtocol(3))
+        );
+        batch.protocol -= 2;
+        assert_eq!(
+            validate_sync_batch(&batch, "peer", &hellos, limits),
+            Err(SyncBatchValidationError::OlderProtocol(1))
+        );
+        batch.protocol += 1;
+        batch.answers = None;
+        assert_eq!(
+            validate_sync_batch(&batch, "peer", &hellos, limits),
+            Err(SyncBatchValidationError::NotAnswered)
+        );
+
+        let mut batch = valid.clone();
+        batch.changes.push(batch.changes[0].clone());
+        assert_eq!(
+            validate_sync_batch(&batch, "peer", &hellos, limits),
+            Err(SyncBatchValidationError::TooManyChanges)
+        );
+        let mut batch = valid.clone();
+        batch.seen.insert("second".to_owned(), 1);
+        batch.seen.insert("third".to_owned(), 1);
+        assert_eq!(
+            validate_sync_batch(&batch, "peer", &hellos, limits),
+            Err(SyncBatchValidationError::TooManyDevices)
+        );
+        assert_eq!(
+            validate_sync_batch(&valid, "p".repeat(5).as_str(), &hellos, limits),
+            Err(SyncBatchValidationError::BadPeerKey)
+        );
+
+        let too_large = SyncBatchLimits {
+            max_page_bytes: 91,
+            ..limits
+        };
+        assert_eq!(
+            validate_sync_batch(&valid, "peer", &hellos, too_large),
+            Err(SyncBatchValidationError::PageTooLarge)
+        );
+    }
+
+    #[test]
+    fn incoming_sync_change_validation_checks_utf16_lengths_and_future_skew() {
+        let change = Change {
+            seq: 1,
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+            stamp: Stamp {
+                wall: 110,
+                counter: 0,
+                device: "peer".to_owned(),
+            },
+            value: Some("[]".to_owned()),
+        };
+        assert!(well_formed_sync_change(&change, 100, 10));
+        let mut invalid = change.clone();
+        invalid.stamp.wall = 111;
+        assert!(!well_formed_sync_change(&invalid, 100, 10));
+        invalid = change.clone();
+        invalid.stamp.counter = HybridClock::MAX_COUNTER + 1;
+        assert!(!well_formed_sync_change(&invalid, 100, 10));
+        invalid = change.clone();
+        invalid.seq = 0;
+        assert!(!well_formed_sync_change(&invalid, 100, 10));
+        invalid = change.clone();
+        invalid.stamp.device = "\u{10000}".repeat(33);
+        assert!(!well_formed_sync_change(&invalid, 100, 10));
+        invalid = change.clone();
+        invalid.value = Some("x".repeat(MAX_INCOMING_VALUE_BYTES + 1));
+        assert!(!well_formed_sync_change(&invalid, 100, 10));
     }
 
     #[test]

@@ -27,6 +27,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Hybrid logical clock UniFFI API | Complete; Kotlin application integration pending |
 | Sync change winner/version-vector UniFFI API | Complete; Kotlin application integration pending |
 | Sync hello fingerprint and change-head digest UniFFI API | Complete; Kotlin application integration pending |
+| Sync-batch envelope and incoming-change validation | Partial; core preflight rules ported |
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
@@ -138,6 +139,13 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 - Added fixed digest vectors, a supplementary-Unicode ordering case, and FFI tests.
 - Exchange validation, page selection and application integration remain Kotlin.
+
+## Twelfth port
+
+**Sync-batch preflight:** Rust validates protocol compatibility, recent-hello answers, page change/device/byte caps, device and peer-key lengths, and incoming change shape, clock skew and encoded value size using Kotlin-compatible UTF-16 and JSON-size rules.
+
+- Added boundary tests for protocol and batch caps, future clocks, counter bounds, supplementary Unicode ids, and JSON escaping.
+- Stateful page application, retired-marker budgets, peer eviction and store-cap decisions remain Kotlin.
 
 ## Remaining Kotlin dependencies
 
