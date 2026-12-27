@@ -282,6 +282,21 @@ impl SyncRecoveryData {
                 state.apply_frame(frame);
             }
         }
+        let initial_clock = Stamp {
+            wall: 0,
+            counter: 0,
+            device: state.device.clone(),
+        };
+        let restored_clock = state.clock.as_ref().map(|saved| Stamp {
+            wall: saved.wall,
+            counter: saved.counter,
+            device: state.device.clone(),
+        });
+        state.clock = Some(
+            restored_clock
+                .filter(|saved| saved > &initial_clock)
+                .unwrap_or(initial_clock),
+        );
         Ok(state)
     }
 }
@@ -290,6 +305,8 @@ impl SyncRecoveryData {
 pub enum SyncStateRecoveryError {
     #[error("bad device id")]
     BadDeviceId,
+    #[error("sync state has no clock")]
+    MissingClock,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -332,6 +349,59 @@ impl SyncRecoveredState {
             retired_me: false,
             rebased: BTreeMap::new(),
         }
+    }
+
+    fn to_snapshot(&self) -> Result<SyncSnapshot, SyncStateRecoveryError> {
+        Ok(SyncSnapshot {
+            format: SYNC_SNAPSHOT_FORMAT,
+            device: self.device.clone(),
+            clock: self
+                .clock
+                .clone()
+                .ok_or(SyncStateRecoveryError::MissingClock)?,
+            seen: self.seen.clone(),
+            items: self.items.values().cloned().collect(),
+            pending: self
+                .pending
+                .iter()
+                .map(|(key, base)| BasedChange {
+                    key: key.clone(),
+                    base: base.clone(),
+                })
+                .collect(),
+            held: self
+                .held_since
+                .iter()
+                .map(|(key, at)| HeldItem {
+                    key: key.clone(),
+                    at: *at,
+                })
+                .collect(),
+            peers: self.peers.clone(),
+            heard: self.heard.clone(),
+            heads: self.heads.clone(),
+            reid_at: self.reid_at.clone(),
+            reids: self.reids.clone(),
+            epoch: self.epoch,
+            reid_due: self.reid_due,
+            rebased: self
+                .rebased
+                .iter()
+                .map(|(key, list)| RebasedItem {
+                    key: key.clone(),
+                    list: Some(list.clone()),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn checkpoint(&self, storage: &dyn SyncStorage) -> Result<(), SyncRecoveryError> {
+        let snapshot = self.to_snapshot()?;
+        storage.write_snapshot_stream(&mut |writer| {
+            serde_json::to_writer(writer, &snapshot).map_err(io::Error::other)
+        })?;
+        storage.clear_log()?;
+        Ok(())
     }
 
     fn apply_frame(&mut self, frame: SyncFrame) {
@@ -490,6 +560,8 @@ pub enum SyncRecoveryError {
     Snapshot(#[from] SnapshotDecodeError),
     #[error(transparent)]
     Log(#[from] SyncLogDecodeError),
+    #[error(transparent)]
+    State(#[from] SyncStateRecoveryError),
 }
 
 pub fn read_sync_recovery(
@@ -501,6 +573,20 @@ pub fn read_sync_recovery(
         .transpose()?;
     let log = read_sync_log(&storage.read_log()?)?;
     Ok(SyncRecoveryData { snapshot, log })
+}
+
+pub fn open_sync_state(
+    storage: &dyn SyncStorage,
+    new_device_id: impl FnOnce() -> String,
+    now_ms: i64,
+) -> Result<SyncRecoveredState, SyncRecoveryError> {
+    let recovery = read_sync_recovery(storage)?;
+    let checkpoint_needed = recovery.snapshot.is_none() || recovery.log.is_torn();
+    let state = recovery.restore_state(new_device_id, now_ms)?;
+    if checkpoint_needed {
+        state.checkpoint(storage)?;
+    }
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -776,7 +862,7 @@ mod tests {
                 {"key": {"kind": "playlist", "id": "list"}, "list": null},
                 {"key": {"kind": "playlist", "id": "another-list"}, "list": "encoded-state"}
             ],
-            "clock": {"wall": 1700000000500_i64, "counter": 1, "device": "phone"}
+            "clock": {"wall": 1700000000500_i64, "counter": 1, "device": "previous-device"}
         }))
         .unwrap();
         let recovery = SyncRecoveryData {
@@ -837,7 +923,9 @@ mod tests {
             }],
             "encoded-state"
         );
-        assert_eq!(state.clock.unwrap().wall, 1700000000500_i64);
+        let clock = state.clock.unwrap();
+        assert_eq!(clock.wall, 1700000000500_i64);
+        assert_eq!(clock.device, "phone");
     }
 
     #[test]
@@ -850,6 +938,15 @@ mod tests {
                 total_bytes: 0,
             },
         };
+        let state = empty().restore_state(|| "created".to_owned(), 0).unwrap();
+        assert_eq!(
+            state.clock,
+            Some(Stamp {
+                wall: 0,
+                counter: 0,
+                device: "created".to_owned()
+            })
+        );
         assert!(matches!(
             empty().restore_state(|| " ".to_owned(), 0),
             Err(SyncStateRecoveryError::BadDeviceId)
@@ -859,5 +956,64 @@ mod tests {
             empty().restore_state(|| long_device, 0),
             Err(SyncStateRecoveryError::BadDeviceId)
         ));
+    }
+
+    #[test]
+    fn open_checkpoints_a_torn_log_before_returning_recovered_state() {
+        let storage = MemorySyncStorage::default();
+        storage.write_snapshot(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        let frame = serde_json::json!({
+            "epoch": 0,
+            "at": 1700000000100_i64,
+            "changes": [{
+                "seq": 5,
+                "kind": "playlist",
+                "id": "after-restart",
+                "stamp": {"wall": 1700000000100_i64, "counter": 0, "device": "phone"},
+                "value": "saved"
+            }]
+        });
+        let encoded = Frames::encode(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        storage.append_log(&encoded).unwrap();
+        storage.append_log(&[0, 0, 0]).unwrap();
+
+        let state = open_sync_state(&storage, || "unused".to_owned(), 1_700_000_000_100).unwrap();
+        assert_eq!(
+            state.items[&ItemKey {
+                kind: "playlist".to_owned(),
+                id: "after-restart".to_owned()
+            }]
+                .value
+                .as_deref(),
+            Some("saved")
+        );
+        assert!(storage.read_log().unwrap().is_empty());
+        let saved = SyncSnapshot::decode_supported_json(
+            storage.read_snapshot().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            saved
+                .items
+                .iter()
+                .any(|change| change.id == "after-restart"
+                    && change.value.as_deref() == Some("saved"))
+        );
+    }
+
+    #[test]
+    fn opening_without_a_snapshot_checkpoints_a_new_store() {
+        let storage = MemorySyncStorage::default();
+        let state = open_sync_state(&storage, || "new-device".to_owned(), 100).unwrap();
+        assert_eq!(state.device, "new-device");
+        assert_eq!(state.clock.unwrap().wall, 0);
+
+        let snapshot = SyncSnapshot::decode_supported_json(
+            storage.read_snapshot().unwrap().as_deref().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.device, "new-device");
+        assert_eq!(snapshot.format, SYNC_SNAPSHOT_FORMAT);
+        assert!(storage.read_log().unwrap().is_empty());
     }
 }
