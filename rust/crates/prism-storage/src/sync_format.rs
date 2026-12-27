@@ -202,6 +202,31 @@ pub struct SyncRecoveryData {
     pub log: RecoveredSyncLog,
 }
 
+impl SyncRecoveryData {
+    pub fn replayable_frames(&self) -> impl Iterator<Item = &SyncFrame> {
+        let epoch = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.epoch);
+        self.log
+            .frames
+            .iter()
+            .filter(move |frame| frame.epoch >= epoch)
+    }
+
+    pub fn last_clock(&self) -> Option<Stamp> {
+        let mut last = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.clock.clone());
+        for frame in self.replayable_frames() {
+            if let Some(clock) = &frame.clock {
+                if last.as_ref().is_none_or(|saved| clock > saved) {
+                    last = Some(clock.clone());
+                }
+            }
+        }
+        last
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SyncRecoveryError {
     #[error("sync storage can't be read: {0}")]
@@ -370,5 +395,40 @@ mod tests {
                 SnapshotDecodeError::NewerFormat(3)
             ))
         ));
+    }
+
+    #[test]
+    fn recovery_skips_old_epoch_frames_and_keeps_the_latest_clock() {
+        let mut snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        snapshot.epoch = 5;
+        snapshot.clock.wall = 100;
+
+        let frame = |epoch, wall| {
+            let mut frame: SyncFrame = serde_json::from_value(serde_json::json!({})).unwrap();
+            frame.epoch = epoch;
+            frame.clock = Some(Stamp {
+                wall,
+                counter: 0,
+                device: "phone".to_owned(),
+            });
+            frame
+        };
+        let recovery = SyncRecoveryData {
+            snapshot: Some(snapshot),
+            log: RecoveredSyncLog {
+                frames: vec![frame(4, 200), frame(5, 90), frame(5, 150)],
+                good_bytes: 0,
+                total_bytes: 0,
+            },
+        };
+
+        assert_eq!(
+            recovery
+                .replayable_frames()
+                .map(|frame| frame.epoch)
+                .collect::<Vec<_>>(),
+            [5, 5]
+        );
+        assert_eq!(recovery.last_clock().unwrap().wall, 150);
     }
 }
