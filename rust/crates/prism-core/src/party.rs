@@ -1,3 +1,5 @@
+use crate::checksum::crc32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedSong {
     pub id: String,
@@ -202,18 +204,6 @@ fn base64_url_decode(encoded: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes)
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut checksum = !0_u32;
-    for byte in bytes {
-        checksum ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0_u32.wrapping_sub(checksum & 1);
-            checksum = (checksum >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !checksum
 }
 
 #[cfg(test)]

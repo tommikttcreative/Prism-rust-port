@@ -31,7 +31,7 @@ UniFFI is the primary Kotlin ABI. The Rust object API is kept small and serializ
 
 ## Storage
 
-No database compatibility break is allowed. Migration work must compare Room schema 13 and desktop migrations, preserve existing table data and validate backup/restore behavior. SQLite foreign keys and WAL are enabled in the Rust foundation.
+No database compatibility break is allowed. Migration work must compare Room schema 13 and desktop migrations, preserve existing table data and validate backup/restore behavior. SQLite foreign keys and WAL are enabled in the Rust foundation. The storage crate also provides Kotlin-compatible sync snapshot/log files and CRC-framed torn-tail recovery; it is not yet connected to the Kotlin sync engine.
 
 ## Error and async rules
 

@@ -32,6 +32,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | Party-plan clock progression | Complete |
 | Party-link binary encoding and validation | Complete |
 | Network-derived time correction | Complete |
+| Kotlin-compatible sync snapshots, logs and frames | Complete |
 | Android target build automation | Workflow added; local NDK not available |
 | Windows target build automation | Workflow added; local x64 Windows GNU executable built |
 
@@ -46,7 +47,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (32 core tests, 4 CLI tests, 1 storage test).
+- Local verification: Rust formatting, Clippy and workspace tests pass (33 core tests, 4 CLI tests, 4 storage tests).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -92,9 +93,18 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - Ported the Kotlin clock's multi-answer median, disagreement tolerance, correction hysteresis, date/latency filtering, and Windows sleep reset behavior.
 - Added five tests based on the existing Kotlin cases. HTTP header parsing and trusted-host filtering remain in Kotlin.
 
+## Seventh port
+
+**Sync persistence primitives:** implemented in `rust/crates/prism-storage/src/lib.rs`.
+
+- Added memory and file-backed storage using Kotlin's `sync.snapshot`, `sync.snapshot.tmp`, `sync.log`, and `.flag` conventions.
+- Snapshot replacement writes and syncs a temporary file before an atomic replacement; log appends are synced before returning.
+- Ported the big-endian length/CRC-32 frame format and torn-tail recovery, with round-trip, corruption, truncation, and file persistence tests.
+- The Kotlin sync-store snapshot serialization, log event model, replay/compaction logic and peer transport remain Kotlin; the Rust storage layer is not yet wired into the app.
+
 ## Remaining Kotlin dependencies
 
 - Playback engine and UI remain in Kotlin.
 - Android Media3, MediaSession, WorkManager, notifications and permissions remain Kotlin.
 - Desktop Compose, JNA/COM, FFmpeg/Java decoders and Javet remain Kotlin/JVM.
-- YouTube, stream solving, lyrics, downloads and sync exchange/storage/transport remain Kotlin until tested parity ports exist.
+- YouTube, stream solving, lyrics, downloads and sync exchange/replay/compaction/transport remain Kotlin until tested parity ports exist.

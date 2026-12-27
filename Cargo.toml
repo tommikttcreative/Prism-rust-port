@@ -21,3 +21,4 @@ serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 uniffi = "0.29"
+prism-core = { path = "rust/crates/prism-core" }
