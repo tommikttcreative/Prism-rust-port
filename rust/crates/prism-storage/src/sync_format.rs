@@ -57,6 +57,16 @@ pub enum SyncBatchApplyError {
     Recovery(#[from] SyncRecoveryError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SyncCompactionError {
+    #[error(transparent)]
+    Storage(#[from] io::Error),
+    #[error(transparent)]
+    Recovery(#[from] SyncRecoveryError),
+    #[error(transparent)]
+    State(#[from] SyncStateRecoveryError),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SyncBatchPlanError {
     #[error("too many devices")]
@@ -824,6 +834,185 @@ impl SyncRecoveredState {
             reid_due: None,
             rebased: Vec::new(),
         };
+        self.append_frame(storage, &frame)?;
+        self.apply_frame(frame);
+        Ok(plan.winners.clone())
+    }
+
+    pub fn delivered(
+        &mut self,
+        storage: &dyn SyncStorage,
+        keys: impl IntoIterator<Item = ItemKey>,
+        at: i64,
+    ) -> Result<Vec<ItemKey>, SyncBatchApplyError> {
+        let delivered = keys
+            .into_iter()
+            .filter(|key| self.pending.contains_key(key))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if delivered.is_empty() {
+            return Ok(delivered);
+        }
+        let frame = SyncFrame {
+            changes: Vec::new(),
+            seen: BTreeMap::new(),
+            clock: self.clock.clone(),
+            at,
+            bases: Vec::new(),
+            delivered: delivered.clone(),
+            peer: None,
+            peer_seen: None,
+            dropped: Vec::new(),
+            epoch: self.epoch,
+            peer_device: None,
+            forget: Vec::new(),
+            reid_due: None,
+            rebased: Vec::new(),
+        };
+        self.append_frame(storage, &frame)?;
+        self.apply_frame(frame);
+        Ok(delivered)
+    }
+
+    pub fn compact(
+        &mut self,
+        storage: &dyn SyncStorage,
+        now_ms: i64,
+        list_parents: &BTreeMap<String, String>,
+    ) -> Result<(), SyncCompactionError> {
+        let mut compacted = self.clone();
+        let active_peers = compacted
+            .peers
+            .values()
+            .filter(|peer| now_ms.wrapping_sub(peer.at) < TOMBSTONE_KEEP_MS)
+            .collect::<Vec<_>>();
+        let expired = compacted
+            .items
+            .values()
+            .filter(|change| {
+                change.value.is_none()
+                    && now_ms.wrapping_sub(
+                        compacted
+                            .held_since
+                            .get(&change.key())
+                            .copied()
+                            .unwrap_or(now_ms),
+                    ) >= TOMBSTONE_KEEP_MS
+                    && active_peers.iter().all(|peer| {
+                        peer.seen.get(&change.stamp.device).copied().unwrap_or(0) >= change.seq
+                    })
+            })
+            .map(|change| change.key())
+            .collect::<BTreeSet<_>>();
+        let gone_parents = expired.clone();
+        for key in &expired {
+            compacted.forget(key);
+        }
+        for (entry_kind, parent_kind) in list_parents {
+            let order_kind = format!("{entry_kind}#order");
+            let value_kind = format!("{entry_kind}#value");
+            let related = compacted
+                .items
+                .values()
+                .filter(|change| {
+                    let list_id = if change.kind == order_kind {
+                        change.id.as_str()
+                    } else if change.kind == *entry_kind || change.kind == value_kind {
+                        change.id.split('/').next().unwrap_or(&change.id)
+                    } else {
+                        return false;
+                    };
+                    gone_parents.contains(&ItemKey {
+                        kind: parent_kind.clone(),
+                        id: list_id.to_owned(),
+                    })
+                })
+                .map(|change| change.key())
+                .collect::<Vec<_>>();
+            for key in related {
+                compacted.forget(&key);
+            }
+        }
+
+        let origins = compacted
+            .items
+            .values()
+            .map(|change| change.stamp.device.clone())
+            .collect::<BTreeSet<_>>();
+        let mut devices = compacted.seen.keys().cloned().collect::<BTreeSet<_>>();
+        devices.extend(compacted.heard.keys().cloned());
+        let quiet = devices
+            .into_iter()
+            .filter(|device| {
+                device != &compacted.device
+                    && !origins.contains(device)
+                    && now_ms.wrapping_sub(
+                        compacted
+                            .heard
+                            .get(device)
+                            .copied()
+                            .unwrap_or(0)
+                            .max(compacted.peers.get(device).map_or(0, |peer| peer.at)),
+                    ) >= TOMBSTONE_KEEP_MS
+            })
+            .collect::<Vec<_>>();
+        for device in quiet {
+            compacted.seen.remove(&device);
+            compacted.heard.remove(&device);
+            compacted.heads.remove(&device);
+        }
+
+        let quiet_peers = compacted
+            .peers
+            .iter()
+            .filter(|(_, peer)| now_ms.wrapping_sub(peer.at) >= TOMBSTONE_KEEP_MS)
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for peer in quiet_peers {
+            compacted.drop_peer(&peer);
+        }
+
+        let active_peers = compacted
+            .peers
+            .values()
+            .filter(|peer| now_ms.wrapping_sub(peer.at) < TOMBSTONE_KEEP_MS)
+            .map(|peer| peer.retired.clone())
+            .collect::<Vec<_>>();
+        let retired = compacted.retired_ids.iter().cloned().collect::<Vec<_>>();
+        for id in retired {
+            if !origins.contains(&id)
+                && active_peers
+                    .iter()
+                    .all(|retired| retired.get(&id).map(String::as_str) == Some("0"))
+            {
+                compacted.retired_ids.remove(&id);
+                compacted.forget(&ItemKey {
+                    kind: RETIRED_KIND.to_owned(),
+                    id,
+                });
+            }
+        }
+
+        let snapshot = compacted.to_snapshot()?;
+        storage.write_snapshot_stream(&mut |writer| {
+            serde_json::to_writer(writer, &snapshot).map_err(io::Error::other)
+        })?;
+        *self = compacted;
+        if let Err(error) = storage.clear_log() {
+            self.log_suspect = true;
+            return Err(error.into());
+        }
+        self.log_bytes = 0;
+        self.log_suspect = false;
+        Ok(())
+    }
+
+    fn append_frame(
+        &mut self,
+        storage: &dyn SyncStorage,
+        frame: &SyncFrame,
+    ) -> Result<(), SyncBatchApplyError> {
         let encoded = Frames::encode(&frame.encode_json()?)?;
         if self.log_suspect {
             self.checkpoint(storage)?;
@@ -834,10 +1023,8 @@ impl SyncRecoveredState {
             self.log_suspect = true;
             return Err(error.into());
         }
-
         self.log_bytes += encoded.len();
-        self.apply_frame(frame);
-        Ok(plan.winners.clone())
+        Ok(())
     }
 
     fn apply_frame(&mut self, frame: SyncFrame) {
@@ -990,6 +1177,12 @@ impl SyncRecoveredState {
         self.items.remove(key);
         self.held_since.remove(key);
         self.pending.remove(key);
+    }
+
+    fn drop_peer(&mut self, peer: &str) {
+        self.peers.remove(peer);
+        self.reid_at.remove(peer);
+        self.clash_votes.remove(peer);
     }
 }
 
@@ -1608,6 +1801,203 @@ mod tests {
         assert!(recovered.peers.contains_key("newer-peer"));
         assert!(!state.reid_at.contains_key("old-peer"));
         assert!(!state.clash_votes.contains_key("old-peer"));
+    }
+
+    #[test]
+    fn delivery_is_durable_idempotent_and_atomic_on_append_failure() {
+        let mut state = SyncRecoveredState::new("phone".to_owned());
+        state.clock = Some(Stamp {
+            wall: 100,
+            counter: 0,
+            device: "phone".to_owned(),
+        });
+        let key = ItemKey {
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+        };
+        state.pending.insert(key.clone(), None);
+
+        state.checkpoint(&FailingAppendStorage).unwrap();
+        assert!(matches!(
+            state.delivered(&FailingAppendStorage, [key.clone()], 101),
+            Err(SyncBatchApplyError::Storage(_))
+        ));
+        assert!(state.pending.contains_key(&key));
+
+        let storage = MemorySyncStorage::default();
+        assert_eq!(
+            state
+                .delivered(&storage, [key.clone(), key.clone()], 101)
+                .unwrap(),
+            vec![key.clone()]
+        );
+        assert!(!state.pending.contains_key(&key));
+        let log_size = storage.log_size();
+        assert!(state.delivered(&storage, [key], 102).unwrap().is_empty());
+        assert_eq!(storage.log_size(), log_size);
+
+        let recovered = open_sync_state(&storage, || "unused".to_owned(), 102).unwrap();
+        assert!(recovered.pending.is_empty());
+    }
+
+    #[test]
+    fn compaction_prunes_acknowledged_tombstones_list_children_and_quiet_records() {
+        let now = TOMBSTONE_KEEP_MS + 1_000;
+        let mut state = SyncRecoveredState::new("phone".to_owned());
+        state.clock = Some(Stamp {
+            wall: now,
+            counter: 0,
+            device: "phone".to_owned(),
+        });
+        let make_change = |kind: &str, id: &str, origin: &str, value: Option<&str>| Change {
+            seq: 1,
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            stamp: Stamp {
+                wall: 1,
+                counter: 0,
+                device: origin.to_owned(),
+            },
+            value: value.map(str::to_owned),
+        };
+        let tombstone = make_change("playlist", "gone", "device-a", None);
+        let tombstone_key = tombstone.key();
+        state.items.insert(tombstone_key.clone(), tombstone);
+        state.held_since.insert(tombstone_key, 0);
+        for change in [
+            make_change("playlist.song", "gone/song", "device-a", Some("song")),
+            make_change(
+                "playlist.song#value",
+                "gone/song",
+                "device-a",
+                Some("value"),
+            ),
+            make_change("playlist.song#order", "gone", "device-a", Some("order")),
+            make_change("playlist.song", "keep/song", "device-a", Some("keep")),
+        ] {
+            state.items.insert(change.key(), change);
+        }
+        state.seen.insert("device-a".to_owned(), 1);
+        state.seen.insert("quiet-device".to_owned(), 2);
+        state.heard.insert("quiet-device".to_owned(), 0);
+        state.heads.insert(
+            "quiet-device".to_owned(),
+            Head {
+                seq: 2,
+                stamp: Stamp {
+                    wall: 2,
+                    counter: 0,
+                    device: "quiet-device".to_owned(),
+                },
+                digest: "head".to_owned(),
+            },
+        );
+        state.peers.insert(
+            "active-peer".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::from([("device-a".to_owned(), 1)]),
+                at: now - 1_000,
+                device: Some("peer-device".to_owned()),
+                retired: BTreeMap::from([("retired-device".to_owned(), "0".to_owned())]),
+            },
+        );
+        state.peers.insert(
+            "quiet-peer".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::new(),
+                at: 0,
+                device: None,
+                retired: BTreeMap::new(),
+            },
+        );
+        state.reid_at.insert("quiet-peer".to_owned(), 1);
+        state.clash_votes.insert("quiet-peer".to_owned(), 1);
+        state.retired_ids.insert("retired-device".to_owned());
+        state.items.insert(
+            ItemKey {
+                kind: RETIRED_KIND.to_owned(),
+                id: "retired-device".to_owned(),
+            },
+            make_change(RETIRED_KIND, "retired-device", "phone", Some("1")),
+        );
+
+        let storage = MemorySyncStorage::default();
+        state.checkpoint(&storage).unwrap();
+        storage.append_log(&Frames::encode(b"{}").unwrap()).unwrap();
+        state
+            .compact(
+                &storage,
+                now,
+                &BTreeMap::from([("playlist.song".to_owned(), "playlist".to_owned())]),
+            )
+            .unwrap();
+
+        assert!(!state.items.contains_key(&ItemKey {
+            kind: "playlist".to_owned(),
+            id: "gone".to_owned()
+        }));
+        assert!(!state.items.contains_key(&ItemKey {
+            kind: "playlist.song".to_owned(),
+            id: "gone/song".to_owned()
+        }));
+        assert!(!state.items.contains_key(&ItemKey {
+            kind: "playlist.song#value".to_owned(),
+            id: "gone/song".to_owned()
+        }));
+        assert!(!state.items.contains_key(&ItemKey {
+            kind: "playlist.song#order".to_owned(),
+            id: "gone".to_owned()
+        }));
+        assert!(state.items.contains_key(&ItemKey {
+            kind: "playlist.song".to_owned(),
+            id: "keep/song".to_owned()
+        }));
+        assert!(!state.seen.contains_key("quiet-device"));
+        assert!(!state.heads.contains_key("quiet-device"));
+        assert!(!state.peers.contains_key("quiet-peer"));
+        assert!(!state.reid_at.contains_key("quiet-peer"));
+        assert!(!state.clash_votes.contains_key("quiet-peer"));
+        assert!(!state.retired_ids.contains("retired-device"));
+        assert_eq!(storage.log_size(), 0);
+    }
+
+    #[test]
+    fn compaction_keeps_a_tombstone_until_every_active_peer_has_seen_it() {
+        let now = TOMBSTONE_KEEP_MS + 1;
+        let mut state = SyncRecoveredState::new("phone".to_owned());
+        state.clock = Some(Stamp {
+            wall: now,
+            counter: 0,
+            device: "phone".to_owned(),
+        });
+        let tombstone = Change {
+            seq: 4,
+            kind: "playlist".to_owned(),
+            id: "deleted".to_owned(),
+            stamp: Stamp {
+                wall: 1,
+                counter: 0,
+                device: "remote".to_owned(),
+            },
+            value: None,
+        };
+        let key = tombstone.key();
+        state.items.insert(key.clone(), tombstone);
+        state.held_since.insert(key.clone(), 0);
+        state.peers.insert(
+            "active-peer".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::from([("remote".to_owned(), 3)]),
+                at: now - 1,
+                device: Some("peer-device".to_owned()),
+                retired: BTreeMap::new(),
+            },
+        );
+
+        state
+            .compact(&MemorySyncStorage::default(), now, &BTreeMap::new())
+            .unwrap();
+        assert!(state.items.contains_key(&key));
     }
 
     #[test]
