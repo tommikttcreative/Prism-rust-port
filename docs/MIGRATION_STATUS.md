@@ -105,6 +105,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - Snapshot replacement writes and syncs a temporary file before an atomic replacement; log appends are synced before returning.
 - Ported the big-endian length/CRC-32 frame format and torn-tail recovery, with round-trip, corruption, truncation, and file persistence tests.
 - Added typed Rust models for Kotlin format-2 snapshot and frame JSON, including camelCase field names, null/default encoding, forward-compatible unknown-field handling, and detection of newer snapshot formats.
+- Added a typed log reader that decodes intact frames, preserves the valid-prefix byte count when a tail is torn, and reports malformed complete frame payloads.
 - Snapshot/frame schema and storage primitives are tested in Rust, but replay/compaction, Kotlin/Rust fixture comparison, peer transport and application wiring remain incomplete; the Kotlin sync engine remains authoritative.
 
 ## Eighth port

@@ -1,3 +1,4 @@
+use crate::Frames;
 use prism_core::sync::{Change, Head, ItemKey, Stamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -141,6 +142,50 @@ impl SyncFrame {
     }
 }
 
+#[derive(Debug)]
+pub struct RecoveredSyncLog {
+    pub frames: Vec<SyncFrame>,
+    pub good_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl RecoveredSyncLog {
+    pub fn is_torn(&self) -> bool {
+        self.good_bytes < self.total_bytes
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncLogDecodeError {
+    #[error("sync log frame {frame_index} can't be read: {source}")]
+    Frame {
+        frame_index: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+pub fn read_sync_log(bytes: &[u8]) -> Result<RecoveredSyncLog, SyncLogDecodeError> {
+    let framed = Frames::read(bytes);
+    let frames = framed
+        .payloads
+        .iter()
+        .enumerate()
+        .map(|(frame_index, payload)| {
+            SyncFrame::decode_json(payload).map_err(|source| SyncLogDecodeError::Frame {
+                frame_index,
+                source,
+            })
+        })
+        .collect::<Result<_, _>>()?;
+
+    Ok(RecoveredSyncLog {
+        frames,
+        good_bytes: framed.good_bytes,
+        total_bytes: framed.total_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +261,43 @@ mod tests {
         assert_eq!(encoded["peerDevice"], serde_json::Value::Null);
         assert_eq!(encoded["reidDue"], serde_json::Value::Null);
         assert!(SyncFrame::decode_json(&frame.encode_json().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn sync_log_decodes_intact_frames_and_drops_only_a_torn_tail() {
+        let frame = SyncFrame {
+            changes: Vec::new(),
+            seen: BTreeMap::new(),
+            clock: None,
+            at: 0,
+            bases: Vec::new(),
+            delivered: Vec::new(),
+            peer: None,
+            peer_seen: None,
+            dropped: Vec::new(),
+            epoch: 0,
+            peer_device: None,
+            forget: Vec::new(),
+            reid_due: None,
+            rebased: Vec::new(),
+        };
+        let payload = frame.encode_json().unwrap();
+        let encoded = Frames::encode(&payload).unwrap();
+        let mut log = encoded.clone();
+        log.extend_from_slice(&[0, 0, 0]);
+
+        let recovered = read_sync_log(&log).unwrap();
+        assert_eq!(recovered.frames, [frame]);
+        assert_eq!(recovered.good_bytes, encoded.len());
+        assert!(recovered.is_torn());
+    }
+
+    #[test]
+    fn sync_log_reports_a_complete_frame_with_invalid_json() {
+        let encoded = Frames::encode(b"{").unwrap();
+        assert!(matches!(
+            read_sync_log(&encoded),
+            Err(SyncLogDecodeError::Frame { frame_index: 0, .. })
+        ));
     }
 }
