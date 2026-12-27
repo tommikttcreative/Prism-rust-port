@@ -25,6 +25,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 | UniFFI bindings crate | Complete |
 | Party-link UniFFI API | Complete; Kotlin application integration pending |
 | Hybrid logical clock UniFFI API | Complete; Kotlin application integration pending |
+| Sync change winner/version-vector UniFFI API | Complete; Kotlin application integration pending |
 | Reqwest foundation | Complete |
 | SQLite foundation | Complete |
 | CLI diagnostic executable | Complete |
@@ -49,7 +50,7 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - UniFFI: exported by `rust/crates/prism-bindings`
 - Executable: `prism-engine` exercises the migrated playback state machine; it is a development diagnostic, not a replacement music player.
 - Windows x64 output: `target/x86_64-pc-windows-gnu/release/prism-engine.exe` (64-bit PE; imports only Windows system DLLs).
-- Local verification: Rust formatting, Clippy and workspace tests pass (3 bindings tests, 35 core tests, 5 CLI tests, 4 storage tests).
+- Local verification: Rust formatting, Clippy and workspace tests pass (4 bindings tests, 35 core tests, 5 CLI tests, 4 storage tests).
 - Kotlin verification: blocked locally because Gradle could not resolve `com.android.application:9.4.1` from the configured plugin repositories.
 
 ## Second port
@@ -118,6 +119,13 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 - Added FFI tests for local-device identity, monotonic ordering and remote-skew rejection.
 - Kotlin sync still uses its existing clock until generated bindings are integrated and side-by-side behavior is verified.
+
+## Tenth port
+
+**Sync merge Kotlin ABI:** `sync_change_wins` and `join_version_vectors` are exported through UniFFI using typed change/stamp records and Kotlin maps.
+
+- Added FFI tests for stamp tie-breaking, tombstone winners, and per-device maximum vector counts.
+- Kotlin's sync exchange/store remains authoritative until the generated bindings are integrated and end-to-end sync parity is verified.
 
 ## Remaining Kotlin dependencies
 

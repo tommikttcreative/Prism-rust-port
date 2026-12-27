@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 #[derive(uniffi::Record)]
@@ -33,6 +34,15 @@ pub struct HybridStamp {
     pub wall: i64,
     pub counter: i32,
     pub device: String,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct SyncChange {
+    pub seq: i64,
+    pub kind: String,
+    pub id: String,
+    pub stamp: HybridStamp,
+    pub value: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -85,6 +95,35 @@ fn ffi_stamp(stamp: prism_core::sync::Stamp) -> HybridStamp {
         counter: stamp.counter,
         device: stamp.device,
     }
+}
+
+fn core_change(change: SyncChange) -> prism_core::sync::Change {
+    prism_core::sync::Change {
+        seq: change.seq,
+        kind: change.kind,
+        id: change.id,
+        stamp: core_stamp(&change.stamp),
+        value: change.value,
+    }
+}
+
+#[uniffi::export]
+pub fn sync_change_wins(incoming: SyncChange, current: Option<SyncChange>) -> bool {
+    let incoming = core_change(incoming);
+    let current = current.map(core_change);
+    prism_core::sync::change_wins(&incoming, current.as_ref())
+}
+
+#[uniffi::export]
+pub fn join_version_vectors(
+    left: HashMap<String, i64>,
+    right: HashMap<String, i64>,
+) -> HashMap<String, i64> {
+    let left = left.into_iter().collect::<BTreeMap<_, _>>();
+    let right = right.into_iter().collect::<BTreeMap<_, _>>();
+    prism_core::sync::join_version_vectors(&left, &right)
+        .into_iter()
+        .collect()
 }
 
 fn core_plan(start_ms: i64, songs: Vec<PartySong>) -> prism_core::party::PartyPlan {
@@ -268,6 +307,44 @@ mod tests {
             device: "fast-clock".to_owned(),
         });
         assert_eq!(clock.last().wall, next.wall + 1_000);
+    }
+
+    #[test]
+    fn sync_merge_rules_are_available_through_ffi() {
+        let stamp = |device: &str| HybridStamp {
+            wall: 100,
+            counter: 2,
+            device: device.to_owned(),
+        };
+        let earlier = SyncChange {
+            seq: 5,
+            kind: "playlist".to_owned(),
+            id: "p1".to_owned(),
+            stamp: stamp("a"),
+            value: Some("title".to_owned()),
+        };
+        let later = SyncChange {
+            seq: 2,
+            kind: "playlist".to_owned(),
+            id: "p1".to_owned(),
+            stamp: stamp("b"),
+            value: None,
+        };
+        assert!(sync_change_wins(later.clone(), Some(earlier.clone())));
+        assert!(!sync_change_wins(earlier, Some(later)));
+
+        let joined = join_version_vectors(
+            HashMap::from([("phone".to_owned(), 8), ("pc".to_owned(), 3)]),
+            HashMap::from([("phone".to_owned(), 4), ("tablet".to_owned(), 7)]),
+        );
+        assert_eq!(
+            joined,
+            HashMap::from([
+                ("phone".to_owned(), 8),
+                ("pc".to_owned(), 3),
+                ("tablet".to_owned(), 7)
+            ])
+        );
     }
 }
 
