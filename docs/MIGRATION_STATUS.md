@@ -108,8 +108,8 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 - Added typed Rust models for Kotlin format-2 snapshot and frame JSON, including camelCase field names, null/default encoding, forward-compatible unknown-field handling, and detection of newer snapshot formats.
 - Added a typed log reader that decodes intact frames, preserves the valid-prefix byte count when a tail is torn, and reports malformed complete frame payloads.
 - Added a storage-level recovery reader that streams and validates the snapshot before reading the log, then returns typed frames and torn-tail metadata without mutating stored data.
-- Recovery filtering now skips frames from prior device-ID epochs and restores the greatest persisted hybrid-clock stamp.
-- Snapshot/frame schema and storage primitives are tested in Rust, but replay/compaction, Kotlin/Rust fixture comparison, peer transport and application wiring remain incomplete; the Kotlin sync engine remains authoritative.
+- Ported snapshot state restoration and ordered frame replay for item winners, held tombstones, version vectors, peer/re-id records, rebased markers, retirement markers and clock restoration; older device-ID epochs are skipped.
+- Compaction, append-failure recovery, tombstone expiry, Kotlin/Rust fixture comparison, peer transport and application wiring remain incomplete; the Kotlin sync engine remains authoritative.
 
 ## Eighth port
 

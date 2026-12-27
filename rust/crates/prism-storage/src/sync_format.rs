@@ -1,10 +1,13 @@
 use crate::{Frames, SyncStorage};
 use prism_core::sync::{Change, Head, ItemKey, Stamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
 pub const SYNC_SNAPSHOT_FORMAT: i32 = 2;
+pub const RETIRED_KIND: &str = "_retired";
+pub const TOMBSTONE_KEEP_MS: i64 = 400 * 24 * 60 * 60 * 1_000;
+const MAX_DEVICE_ID_UTF16_UNITS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -225,6 +228,258 @@ impl SyncRecoveryData {
         }
         last
     }
+
+    pub fn restore_state(
+        self,
+        new_device_id: impl FnOnce() -> String,
+        now_ms: i64,
+    ) -> Result<SyncRecoveredState, SyncStateRecoveryError> {
+        let device = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.device.clone())
+            .unwrap_or_else(new_device_id);
+        if device.trim().is_empty() || device.encode_utf16().count() > MAX_DEVICE_ID_UTF16_UNITS {
+            return Err(SyncStateRecoveryError::BadDeviceId);
+        }
+
+        let mut state = SyncRecoveredState::new(device);
+        if let Some(snapshot) = self.snapshot {
+            state.clock = Some(snapshot.clock);
+            state.items = snapshot
+                .items
+                .into_iter()
+                .map(|change| (change.key(), change))
+                .collect();
+            state.seen = snapshot.seen;
+            state.pending = snapshot
+                .pending
+                .into_iter()
+                .map(|based| (based.key, based.base))
+                .collect();
+            state.held_since = snapshot
+                .held
+                .into_iter()
+                .map(|held| (held.key, held.at))
+                .collect();
+            state.peers = snapshot.peers;
+            state.heard = snapshot.heard;
+            state.heads = snapshot.heads;
+            state.reid_at = snapshot.reid_at;
+            state.reids = snapshot.reids;
+            state.epoch = snapshot.epoch;
+            state.reid_due = snapshot.reid_due;
+            state.rebased = snapshot
+                .rebased
+                .into_iter()
+                .filter_map(|rebased| rebased.list.map(|list| (rebased.key, list)))
+                .collect();
+            state.honor_waiting(now_ms);
+        }
+
+        for frame in self.log.frames {
+            if frame.epoch >= state.epoch {
+                state.apply_frame(frame);
+            }
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SyncStateRecoveryError {
+    #[error("bad device id")]
+    BadDeviceId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRecoveredState {
+    pub device: String,
+    pub clock: Option<Stamp>,
+    pub items: BTreeMap<ItemKey, Change>,
+    pub seen: BTreeMap<String, i64>,
+    pub pending: BTreeMap<ItemKey, Option<Change>>,
+    pub held_since: BTreeMap<ItemKey, i64>,
+    pub peers: BTreeMap<String, SyncPeer>,
+    pub heard: BTreeMap<String, i64>,
+    pub heads: BTreeMap<String, Head>,
+    pub reid_at: BTreeMap<String, i64>,
+    pub reids: Vec<i64>,
+    pub epoch: i64,
+    pub reid_due: bool,
+    pub retired_ids: BTreeSet<String>,
+    pub retired_me: bool,
+    pub rebased: BTreeMap<ItemKey, String>,
+}
+
+impl SyncRecoveredState {
+    fn new(device: String) -> Self {
+        Self {
+            device,
+            clock: None,
+            items: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            held_since: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            heard: BTreeMap::new(),
+            heads: BTreeMap::new(),
+            reid_at: BTreeMap::new(),
+            reids: Vec::new(),
+            epoch: 0,
+            reid_due: false,
+            retired_ids: BTreeSet::new(),
+            retired_me: false,
+            rebased: BTreeMap::new(),
+        }
+    }
+
+    fn apply_frame(&mut self, frame: SyncFrame) {
+        for key in frame.dropped {
+            self.forget(&key);
+        }
+        for based in frame.bases {
+            self.pending.insert(based.key, based.base);
+        }
+        for change in &frame.changes {
+            self.hold(change, frame.at);
+        }
+        for (device, sequence) in frame.seen {
+            let current = self.seen.get(&device).copied().unwrap_or(0);
+            if sequence > current {
+                self.seen.insert(device, sequence);
+            }
+        }
+        for peer in frame.forget {
+            self.peers.remove(&peer);
+            self.reid_at.remove(&peer);
+        }
+        if let (Some(peer), Some(seen)) = (frame.peer, frame.peer_seen) {
+            self.peers.insert(
+                peer,
+                SyncPeer {
+                    seen,
+                    at: frame.at,
+                    device: frame.peer_device,
+                    retired: BTreeMap::new(),
+                },
+            );
+        }
+        self.retire_from(&frame.changes, frame.at);
+        for key in frame.delivered {
+            self.pending.remove(&key);
+        }
+        if let Some(reid_due) = frame.reid_due {
+            self.reid_due = reid_due;
+        }
+        for rebased in frame.rebased {
+            if let Some(list) = rebased.list {
+                self.rebased.insert(rebased.key, list);
+            } else {
+                self.rebased.remove(&rebased.key);
+            }
+        }
+        if let Some(clock) = frame.clock {
+            if self.clock.as_ref().is_none_or(|current| clock > *current) {
+                self.clock = Some(clock);
+            }
+        }
+    }
+
+    fn hold(&mut self, change: &Change, at: i64) {
+        let key = change.key();
+        if self
+            .items
+            .get(&key)
+            .is_none_or(|current| change.stamp > current.stamp)
+        {
+            self.items.insert(key.clone(), change.clone());
+            if change.value.is_none() {
+                self.held_since.insert(key, at);
+            } else {
+                self.held_since.remove(&key);
+            }
+        }
+        if !self.retired_ids.contains(&change.stamp.device) {
+            let sequence = self.seen.get(&change.stamp.device).copied().unwrap_or(0);
+            if change.seq > sequence {
+                self.seen.insert(change.stamp.device.clone(), change.seq);
+            }
+        }
+        let head_sequence = self
+            .heads
+            .get(&change.stamp.device)
+            .map_or(0, |head| head.seq);
+        if change.seq >= head_sequence {
+            self.heads
+                .insert(change.stamp.device.clone(), Head::of(change));
+        }
+        if change.stamp.device != self.device {
+            let heard = self.heard.get(&change.stamp.device).copied().unwrap_or(0);
+            if at > heard {
+                self.heard.insert(change.stamp.device.clone(), at);
+            }
+        }
+    }
+
+    fn retire_from(&mut self, changes: &[Change], at: i64) {
+        let live_ids = self.live_ids(at);
+        for change in changes {
+            if change.kind != RETIRED_KIND
+                || change.value.is_none()
+                || self.items.get(&change.key()) != Some(change)
+            {
+                continue;
+            }
+            if change.id == self.device {
+                self.retired_me = true;
+            } else if !live_ids.contains(&change.id) {
+                self.retire(&change.id);
+            }
+        }
+    }
+
+    fn honor_waiting(&mut self, at: i64) {
+        let live_ids = self.live_ids(at);
+        let markers = self
+            .items
+            .values()
+            .filter(|change| change.kind == RETIRED_KIND && change.value.is_some())
+            .map(|change| change.id.clone())
+            .collect::<Vec<_>>();
+        for id in markers {
+            if self.retired_ids.contains(&id) {
+                continue;
+            }
+            if id == self.device {
+                self.retired_me = true;
+            } else if !live_ids.contains(&id) {
+                self.retire(&id);
+            }
+        }
+    }
+
+    fn live_ids(&self, at: i64) -> BTreeSet<String> {
+        self.peers
+            .values()
+            .filter(|peer| at.wrapping_sub(peer.at) < TOMBSTONE_KEEP_MS)
+            .filter_map(|peer| peer.device.as_ref())
+            .filter(|device| **device != self.device)
+            .cloned()
+            .collect()
+    }
+
+    fn retire(&mut self, id: &str) {
+        self.seen.remove(id);
+        self.heads.remove(id);
+        self.retired_ids.insert(id.to_owned());
+    }
+
+    fn forget(&mut self, key: &ItemKey) {
+        self.items.remove(key);
+        self.held_since.remove(key);
+        self.pending.remove(key);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -430,5 +685,179 @@ mod tests {
             [5, 5]
         );
         assert_eq!(recovery.last_clock().unwrap().wall, 150);
+    }
+
+    #[test]
+    fn state_restore_replays_snapshot_and_current_epoch_frames_in_order() {
+        let mut snapshot = SyncSnapshot::decode_json(FORMAT_2_SAMPLE.as_bytes()).unwrap();
+        snapshot.epoch = 2;
+        snapshot.seen.insert("old".to_owned(), 9);
+        snapshot.heads.insert(
+            "old".to_owned(),
+            Head {
+                seq: 9,
+                stamp: Stamp {
+                    wall: 1,
+                    counter: 0,
+                    device: "old".to_owned(),
+                },
+                digest: "old-head".to_owned(),
+            },
+        );
+        snapshot.pending.push(BasedChange {
+            key: ItemKey {
+                kind: "playlist".to_owned(),
+                id: "pending".to_owned(),
+            },
+            base: None,
+        });
+        snapshot.held.push(HeldItem {
+            key: ItemKey {
+                kind: "playlist".to_owned(),
+                id: "favorites".to_owned(),
+            },
+            at: 77,
+        });
+        snapshot.peers.insert(
+            "stale-connection".to_owned(),
+            SyncPeer {
+                seen: BTreeMap::new(),
+                at: 1,
+                device: Some("old-device".to_owned()),
+                retired: BTreeMap::new(),
+            },
+        );
+        snapshot.reid_at.insert("stale-connection".to_owned(), 1);
+        snapshot.rebased.push(RebasedItem {
+            key: ItemKey {
+                kind: "playlist".to_owned(),
+                id: "list".to_owned(),
+            },
+            list: Some("old-list".to_owned()),
+        });
+
+        let change = |seq, kind: &str, id: &str, wall, value: Option<&str>| {
+            serde_json::json!({
+                "seq": seq,
+                "kind": kind,
+                "id": id,
+                "stamp": {"wall": wall, "counter": 0, "device": "peer"},
+                "value": value
+            })
+        };
+        let stale = serde_json::from_value(serde_json::json!({
+            "epoch": 1,
+            "at": 500,
+            "changes": [change(1, "playlist", "ignored", 2000, Some("stale"))],
+            "clock": {"wall": 3000, "counter": 0, "device": "peer"}
+        }))
+        .unwrap();
+        let at = 1_700_000_000_200_i64;
+        let current = serde_json::from_value(serde_json::json!({
+            "epoch": 2,
+            "at": at,
+            "changes": [
+                change(5, "playlist", "pending", 1700000000100_i64, Some("new")),
+                change(6, "playlist", "removed", 1700000000101_i64, None),
+                change(7, RETIRED_KIND, "old", 1700000000102_i64, Some("1")),
+                change(8, RETIRED_KIND, "tablet", 1700000000103_i64, Some("1")),
+                change(9, RETIRED_KIND, "phone", 1700000000104_i64, Some("1"))
+            ],
+            "seen": {"peer": 10, "old": 12},
+            "bases": [{"key": {"kind": "playlist", "id": "pending"}, "base": null}],
+            "delivered": [{"kind": "playlist", "id": "pending"}],
+            "dropped": [{"kind": "playlist", "id": "favorites"}],
+            "peer": "new-connection",
+            "peerSeen": {"phone": 5},
+            "peerDevice": "tablet",
+            "forget": ["stale-connection"],
+            "reidDue": true,
+            "rebased": [
+                {"key": {"kind": "playlist", "id": "list"}, "list": null},
+                {"key": {"kind": "playlist", "id": "another-list"}, "list": "encoded-state"}
+            ],
+            "clock": {"wall": 1700000000500_i64, "counter": 1, "device": "phone"}
+        }))
+        .unwrap();
+        let recovery = SyncRecoveryData {
+            snapshot: Some(snapshot),
+            log: RecoveredSyncLog {
+                frames: vec![stale, current],
+                good_bytes: 0,
+                total_bytes: 0,
+            },
+        };
+
+        let state = recovery.restore_state(|| "unused".to_owned(), at).unwrap();
+        let pending = ItemKey {
+            kind: "playlist".to_owned(),
+            id: "pending".to_owned(),
+        };
+        let removed = ItemKey {
+            kind: "playlist".to_owned(),
+            id: "removed".to_owned(),
+        };
+        let favorites = ItemKey {
+            kind: "playlist".to_owned(),
+            id: "favorites".to_owned(),
+        };
+        assert_eq!(state.device, "phone");
+        assert_eq!(state.epoch, 2);
+        assert_eq!(state.items[&pending].value.as_deref(), Some("new"));
+        assert_eq!(state.items[&removed].value, None);
+        assert!(!state.items.contains_key(&favorites));
+        assert!(!state.items.contains_key(&ItemKey {
+            kind: "playlist".to_owned(),
+            id: "ignored".to_owned()
+        }));
+        assert!(!state.pending.contains_key(&pending));
+        assert_eq!(state.held_since[&removed], at);
+        assert!(!state.held_since.contains_key(&favorites));
+        assert_eq!(state.seen["peer"], 10);
+        assert!(!state.seen.contains_key("old"));
+        assert!(!state.heads.contains_key("old"));
+        assert!(state.retired_ids.contains("old"));
+        assert!(!state.retired_ids.contains("tablet"));
+        assert!(state.retired_me);
+        assert!(!state.peers.contains_key("stale-connection"));
+        assert_eq!(
+            state.peers["new-connection"].device.as_deref(),
+            Some("tablet")
+        );
+        assert!(!state.reid_at.contains_key("stale-connection"));
+        assert!(state.reid_due);
+        assert!(!state.rebased.contains_key(&ItemKey {
+            kind: "playlist".to_owned(),
+            id: "list".to_owned()
+        }));
+        assert_eq!(
+            state.rebased[&ItemKey {
+                kind: "playlist".to_owned(),
+                id: "another-list".to_owned()
+            }],
+            "encoded-state"
+        );
+        assert_eq!(state.clock.unwrap().wall, 1700000000500_i64);
+    }
+
+    #[test]
+    fn state_restore_validates_device_id_only_when_creating_a_store() {
+        let empty = || SyncRecoveryData {
+            snapshot: None,
+            log: RecoveredSyncLog {
+                frames: Vec::new(),
+                good_bytes: 0,
+                total_bytes: 0,
+            },
+        };
+        assert!(matches!(
+            empty().restore_state(|| " ".to_owned(), 0),
+            Err(SyncStateRecoveryError::BadDeviceId)
+        ));
+        let long_device = "d".repeat(MAX_DEVICE_ID_UTF16_UNITS + 1);
+        assert!(matches!(
+            empty().restore_state(|| long_device, 0),
+            Err(SyncStateRecoveryError::BadDeviceId)
+        ));
     }
 }
