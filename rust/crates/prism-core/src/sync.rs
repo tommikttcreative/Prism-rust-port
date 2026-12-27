@@ -435,7 +435,7 @@ fn utf16_length(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-fn json_string_size(value: &str) -> usize {
+pub fn json_string_size(value: &str) -> usize {
     value.chars().fold(0_usize, |size, character| {
         let bytes = match character {
             '"' | '\\' => 2,
@@ -449,7 +449,7 @@ fn json_string_size(value: &str) -> usize {
     })
 }
 
-fn sync_change_size(change: &Change) -> u64 {
+pub fn sync_change_size(change: &Change) -> u64 {
     let value_size = change.value.as_deref().map(json_string_size).unwrap_or(4);
     (json_string_size(&change.kind)
         + json_string_size(&change.id)

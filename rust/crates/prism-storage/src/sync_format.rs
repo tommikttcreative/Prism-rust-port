@@ -1,6 +1,7 @@
 use crate::{Frames, SyncStorage};
 use prism_core::sync::{
-    change_wins, partition_sync_batch_changes, Change, Head, HybridClock, ItemKey, Stamp, SyncBatch,
+    change_wins, json_string_size, partition_sync_batch_changes, sync_change_size, Change, Head,
+    HybridClock, ItemKey, Stamp, SyncBatch,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,12 +16,23 @@ const MAX_DEVICE_ID_UTF16_UNITS: usize = 64;
 pub struct SyncBatchPlan {
     pub winners: Vec<Change>,
     pub bases: Vec<BasedChange>,
+    pub dropped: Vec<ItemKey>,
     pub raise: BTreeMap<String, i64>,
     pub retired_progress: BTreeMap<String, i64>,
     pub retired_ids: BTreeSet<String>,
     pub skipped: usize,
     pub proof: bool,
     pub evidence: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncBatchPlanLimits {
+    pub max_future_ms: i64,
+    pub max_retired: usize,
+    pub max_devices: usize,
+    pub max_unknown_bytes: u64,
+    pub max_store_bytes: u64,
+    pub known_kinds: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +51,8 @@ pub enum SyncBatchApplyError {
 pub enum SyncBatchPlanError {
     #[error("too many devices")]
     TooManyDevices,
+    #[error("the sync store is full")]
+    StoreFull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +373,7 @@ pub struct SyncRecoveredState {
     pub retired_ids: BTreeSet<String>,
     pub retired_me: bool,
     pub rebased: BTreeMap<ItemKey, String>,
+    pub clash_votes: BTreeMap<String, usize>,
     log_suspect: bool,
     log_bytes: usize,
 }
@@ -369,13 +384,11 @@ impl SyncRecoveredState {
         &self,
         batch: &SyncBatch,
         now_ms: i64,
-        max_future_ms: i64,
-        max_retired: usize,
-        max_devices: usize,
+        limits: &SyncBatchPlanLimits,
     ) -> Result<SyncBatchPlan, SyncBatchPlanError> {
         let mut partition =
-            partition_sync_batch_changes(batch, &self.device, now_ms, max_future_ms);
-        let mut room = max_retired.saturating_sub(
+            partition_sync_batch_changes(batch, &self.device, now_ms, limits.max_future_ms);
+        let mut room = limits.max_retired.saturating_sub(
             self.items
                 .values()
                 .filter(|change| change.kind == RETIRED_KIND && change.value.is_some())
@@ -426,7 +439,7 @@ impl SyncRecoveredState {
             devices.extend(partition.vector.keys().cloned());
         }
         devices.retain(|device| !retired_ids.contains(device));
-        if devices.len() > max_devices {
+        if devices.len() > limits.max_devices {
             return Err(SyncBatchPlanError::TooManyDevices);
         }
 
@@ -503,6 +516,86 @@ impl SyncRecoveredState {
             }
         }
 
+        let is_unknown = |kind: &str| {
+            limits
+                .known_kinds
+                .as_ref()
+                .is_some_and(|known| !kind.starts_with('_') && !known.contains(kind))
+        };
+        let replaced = winners.iter().fold(0_i128, |total, change| {
+            total
+                + self
+                    .items
+                    .get(&change.key())
+                    .map_or(0, |current| sync_change_size(current) as i128)
+        });
+        let adding = winners
+            .iter()
+            .map(|change| sync_change_size(change) as i128)
+            .sum::<i128>();
+        let unknown_adding = winners.iter().fold(0_i128, |total, change| {
+            total
+                + if is_unknown(&change.kind) {
+                    sync_change_size(change) as i128
+                } else {
+                    0
+                }
+                - if self
+                    .items
+                    .get(&change.key())
+                    .is_some_and(|current| is_unknown(&current.kind))
+                {
+                    self.items
+                        .get(&change.key())
+                        .map_or(0, |current| sync_change_size(current) as i128)
+                } else {
+                    0
+                }
+        });
+        let unknown_bytes = self
+            .items
+            .values()
+            .filter(|change| is_unknown(&change.kind))
+            .map(|change| sync_change_size(change) as i128)
+            .sum::<i128>();
+        let over_unknown = unknown_bytes + unknown_adding - limits.max_unknown_bytes as i128;
+        let mut dropped = Vec::new();
+        if over_unknown > 0 {
+            let mut candidates = self
+                .items
+                .values()
+                .filter(|change| {
+                    is_unknown(&change.kind) && !winner_indices.contains_key(&change.key())
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by(|left, right| left.stamp.cmp(&right.stamp));
+            let mut freed = 0_i128;
+            for change in candidates {
+                if freed >= over_unknown {
+                    break;
+                }
+                dropped.push(change.key());
+                freed += sync_change_size(change) as i128;
+            }
+        }
+        let dropped_bytes = dropped
+            .iter()
+            .filter_map(|key| self.items.get(key))
+            .map(|change| sync_change_size(change) as i128)
+            .sum::<i128>();
+        let growth = adding - replaced - dropped_bytes;
+        let total_bytes = self
+            .items
+            .values()
+            .map(|change| sync_change_size(change) as i128)
+            .sum::<i128>();
+        if growth > 0
+            && total_bytes + self.meta_bytes() as i128 + growth > limits.max_store_bytes as i128
+        {
+            return Err(SyncBatchPlanError::StoreFull);
+        }
+        winners.retain(|change| !dropped.contains(&change.key()));
+
         let bases = winners
             .iter()
             .filter(|change| {
@@ -517,6 +610,7 @@ impl SyncRecoveredState {
         Ok(SyncBatchPlan {
             winners,
             bases,
+            dropped,
             raise,
             retired_progress,
             retired_ids,
@@ -544,6 +638,7 @@ impl SyncRecoveredState {
             retired_ids: BTreeSet::new(),
             retired_me: false,
             rebased: BTreeMap::new(),
+            clash_votes: BTreeMap::new(),
             log_suspect: false,
             log_bytes: 0,
         }
@@ -593,6 +688,46 @@ impl SyncRecoveredState {
         })
     }
 
+    fn meta_bytes(&self) -> u64 {
+        let mut bytes = 0_u64;
+        for device in self.seen.keys().chain(self.heard.keys()) {
+            bytes = bytes.saturating_add(json_string_size(device) as u64 + 24);
+        }
+        for device in self.heads.keys() {
+            bytes = bytes.saturating_add(json_string_size(device) as u64 + 120);
+        }
+        for (key, peer) in &self.peers {
+            bytes = bytes.saturating_add(json_string_size(key) as u64 + 32);
+            if let Some(device) = &peer.device {
+                bytes = bytes.saturating_add(json_string_size(device) as u64);
+            }
+            for device in peer.seen.keys() {
+                bytes = bytes.saturating_add(json_string_size(device) as u64 + 24);
+            }
+            for (device, digest) in &peer.retired {
+                bytes = bytes.saturating_add(
+                    json_string_size(device) as u64 + json_string_size(digest) as u64 + 8,
+                );
+            }
+        }
+        for peer in self.clash_votes.keys() {
+            bytes = bytes.saturating_add(json_string_size(peer) as u64 + 16);
+        }
+        for peer in self.reid_at.keys() {
+            bytes = bytes.saturating_add(json_string_size(peer) as u64 + 24);
+        }
+        bytes = bytes.saturating_add(self.reids.len() as u64 * 16);
+        for (key, list) in &self.rebased {
+            bytes = bytes.saturating_add(
+                json_string_size(&key.kind) as u64
+                    + json_string_size(&key.id) as u64
+                    + json_string_size(list) as u64
+                    + 16,
+            );
+        }
+        bytes
+    }
+
     pub fn checkpoint(&self, storage: &dyn SyncStorage) -> Result<(), SyncRecoveryError> {
         let snapshot = self.to_snapshot()?;
         storage.write_snapshot_stream(&mut |writer| {
@@ -632,7 +767,7 @@ impl SyncRecoveredState {
             delivered: Vec::new(),
             peer: None,
             peer_seen: None,
-            dropped: Vec::new(),
+            dropped: plan.dropped.clone(),
             epoch: self.epoch,
             peer_device: None,
             forget: Vec::new(),
@@ -1266,6 +1401,18 @@ mod tests {
             value: Some("old".to_owned()),
         };
         state.items.insert(existing.key(), existing.clone());
+        let legacy = Change {
+            seq: 1,
+            kind: "future-kind".to_owned(),
+            id: "retained".to_owned(),
+            stamp: Stamp {
+                wall: 1,
+                counter: 0,
+                device: "legacy".to_owned(),
+            },
+            value: Some("unknown".to_owned()),
+        };
+        state.items.insert(legacy.key(), legacy.clone());
 
         let incoming = |seq, kind: &str, id: &str, wall, value: Option<&str>| Change {
             seq,
@@ -1296,13 +1443,22 @@ mod tests {
             your_head: None,
         };
 
-        let plan = state.plan_batch(&batch, 100, 10, 0, 2).unwrap();
+        let limits = SyncBatchPlanLimits {
+            max_future_ms: 10,
+            max_retired: 0,
+            max_devices: 2,
+            max_unknown_bytes: 0,
+            max_store_bytes: 100_000,
+            known_kinds: Some(BTreeSet::from(["playlist".to_owned()])),
+        };
+        let plan = state.plan_batch(&batch, 100, &limits).unwrap();
         assert_eq!(plan.winners.len(), 3);
         assert_eq!(plan.winners[0].value.as_deref(), Some("winner"));
         assert_eq!(plan.winners[1].id, "z-key");
         assert_eq!(plan.winners[1].value.as_deref(), Some("replacement"));
         assert_eq!(plan.winners[2].id, "a-key");
         assert_eq!(plan.skipped, 2);
+        assert_eq!(plan.dropped, [legacy.key()]);
         assert_eq!(
             plan.raise,
             BTreeMap::from([("peer".to_owned(), 8), ("phone".to_owned(), 2)])
@@ -1310,8 +1466,26 @@ mod tests {
         assert!(plan.retired_ids.is_empty());
         assert!(plan.evidence);
         assert!(matches!(
-            state.plan_batch(&batch, 100, 10, 0, 1),
+            state.plan_batch(
+                &batch,
+                100,
+                &SyncBatchPlanLimits {
+                    max_devices: 1,
+                    ..limits.clone()
+                }
+            ),
             Err(SyncBatchPlanError::TooManyDevices)
+        ));
+        assert!(matches!(
+            state.plan_batch(
+                &batch,
+                100,
+                &SyncBatchPlanLimits {
+                    max_store_bytes: 1,
+                    ..limits.clone()
+                }
+            ),
+            Err(SyncBatchPlanError::StoreFull)
         ));
 
         let unchanged_items = state.items.clone();
@@ -1348,6 +1522,7 @@ mod tests {
         assert_eq!(recovered.seen["peer"], 8);
         assert_eq!(recovered.seen["phone"], 2);
         assert_eq!(recovered.pending.len(), 3);
+        assert!(!recovered.items.contains_key(&legacy.key()));
     }
 
     #[test]

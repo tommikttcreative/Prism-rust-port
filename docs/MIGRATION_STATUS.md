@@ -143,10 +143,10 @@ The audit found 13 Android Room database migrations and a corresponding desktop 
 
 ## Twelfth port
 
-**Sync-batch preflight and application core:** Rust validates protocol compatibility, recent-hello answers, page change/device/byte caps, device and peer-key lengths, and incoming change shape, clock skew and encoded value size using Kotlin-compatible UTF-16 and JSON-size rules. Its store planner partitions usable changes from skipped-but-counted remote changes, applies retired-marker and device-count caps, resolves winning changes, and calculates seen-vector updates and clash evidence. Winning changes and their pending bases are now appended as a durable frame before recovered state is mutated; a failed append leaves application state intact and forces a safe checkpoint before retry. The envelope and change-shape checks are exported through UniFFI.
+**Sync-batch preflight and application core:** Rust validates protocol compatibility, recent-hello answers, page change/device/byte caps, device and peer-key lengths, and incoming change shape, clock skew and encoded value size using Kotlin-compatible UTF-16 and JSON-size rules. Its store planner partitions usable changes from skipped-but-counted remote changes, applies retired-marker and device-count caps, resolves winning changes, updates seen vectors, and calculates clash evidence. It also drops the oldest unknown-kind items to honor the unknown-data budget and refuses growth past the calculated store cap. Winning changes, dropped keys and pending bases are appended as a durable frame before recovered state is mutated; a failed append leaves application state intact and forces a safe checkpoint before retry. The envelope and change-shape checks are exported through UniFFI.
 
 - Added boundary tests for protocol and batch caps, future clocks, counter bounds, supplementary Unicode ids, and JSON escaping.
-- Peer-state persistence/eviction, exact store-cap decisions, exchange tracking, re-identification and delivery accounting remain Kotlin.
+- Peer-state persistence/eviction, exchange tracking, re-identification and delivery accounting remain Kotlin.
 
 ## Remaining Kotlin dependencies
 
